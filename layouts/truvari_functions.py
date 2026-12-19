@@ -4,17 +4,20 @@ import datetime
 import subprocess
 import json
 import sys
+import uuid
 from dash import html
 import shutil
 import plotly.express as px
 from layouts.visualize_functions import load_vcf_dataframe
+from layouts.workspace_storage import DATA_ROOT, session_path, univar_path
+
 APP_ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.abspath(os.path.join(APP_ROOT, "..")))
-UPLOAD_DIRECTORY = os.path.join(APP_ROOT, "..", "uploaded_files")
+UPLOAD_DIRECTORY = str(DATA_ROOT)
 TRUVARI_OUTPUT_DIR = os.path.join(UPLOAD_DIRECTORY, "truvari_output")
-os.makedirs(TRUVARI_OUTPUT_DIR, exist_ok=True)
+os.makedirs(session_path(TRUVARI_OUTPUT_DIR), exist_ok=True)
 TRUVARI_UPLOAD_CACHE_DIR = os.path.join(TRUVARI_OUTPUT_DIR, "upload_cache")
-os.makedirs(TRUVARI_UPLOAD_CACHE_DIR, exist_ok=True)
+os.makedirs(session_path(TRUVARI_UPLOAD_CACHE_DIR), exist_ok=True)
 # Son oluşturulan run klasörü (global pointer)
 
 
@@ -149,7 +152,7 @@ def save_uploaded_file(name, content):
     """
 
     # ✅ Ensure cache directory exists at the exact moment of upload
-    os.makedirs(TRUVARI_UPLOAD_CACHE_DIR, exist_ok=True)
+    os.makedirs(session_path(TRUVARI_UPLOAD_CACHE_DIR), exist_ok=True)
 
     if not content:
         raise ValueError("No uploaded file content received.")
@@ -160,7 +163,9 @@ def save_uploaded_file(name, content):
     data = content.encode("utf8").split(b";base64,")[1]
 
     safe_name = os.path.basename(name)
-    filepath = os.path.abspath(os.path.join(TRUVARI_UPLOAD_CACHE_DIR, safe_name))
+    if safe_name in ("", ".", ".."):
+        raise ValueError("Invalid uploaded file name.")
+    filepath = os.path.abspath(os.path.join(session_path(TRUVARI_UPLOAD_CACHE_DIR), f"{uuid.uuid4().hex[:8]}_{safe_name}"))
 
     with open(filepath, "wb") as f:
         f.write(base64.b64decode(data))
@@ -176,8 +181,7 @@ REFERENCE_EXTENSIONS = (".fa", ".fasta", ".fna")
 def get_reference_options():
     """
     List reference FASTA files available in uploaded_files/reference_files.
-    These files can be copied manually, mounted through Docker, or uploaded
-    through the SV-EViz interface.
+    These files can be copied manually or mounted through Docker.
     """
     options = []
 
@@ -197,25 +201,27 @@ def get_reference_options():
 
 def save_uploaded_reference_file(name, content):
     """
-    Save an uploaded reference FASTA file into uploaded_files/reference_files.
+    Save a FASTA in a private directory with room for its own index.
     This is intended mainly for smaller custom FASTA files or testing.
     Large WGS references should preferably be copied/mounted into this folder.
     """
-    if not name.lower().endswith(REFERENCE_EXTENSIONS):
+    safe_name = os.path.basename(name or "")
+    if safe_name in ("", ".", "..") or not safe_name.lower().endswith(REFERENCE_EXTENSIONS):
         raise ValueError("Reference genome must be a .fa, .fasta, or .fna file.")
 
-    data = content.encode("utf8").split(b";base64,")[1]
-    filepath = os.path.abspath(os.path.join(REFERENCE_FILES_DIR, name))
-
-    with open(filepath, "wb") as f:
-        f.write(base64.b64decode(data))
+    data = base64.b64decode(content.split(";base64,", 1)[1], validate=True)
+    directory = os.path.join(session_path(TRUVARI_UPLOAD_CACHE_DIR), uuid.uuid4().hex)
+    os.makedirs(directory, mode=0o700)
+    filepath = os.path.join(directory, "reference" + os.path.splitext(safe_name)[1].lower())
+    with open(filepath, "xb") as f:
+        f.write(data)
 
     return filepath
     
-def _run(cmd, logf, env=None):
+def _run(cmd, logf, env=None, timeout=1800):
     logf.write(" ".join(cmd) + "\n")
     logf.flush()
-    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env, timeout=timeout)
     logf.write(r.stdout + "\n")
     logf.flush()
     r.check_returncode()
@@ -380,7 +386,7 @@ def _remove_from_truvari_upload_cache(path):
             return
 
         path = os.path.abspath(path)
-        cache_dir = os.path.abspath(TRUVARI_UPLOAD_CACHE_DIR)
+        cache_dir = os.path.abspath(session_path(TRUVARI_UPLOAD_CACHE_DIR))
 
         if os.path.exists(path) and os.path.commonpath([path, cache_dir]) == cache_dir:
             os.remove(path)
@@ -462,7 +468,7 @@ def run_truvari_pipeline(base_choice, base_vcf_uploaded, comp_vcf, reference_fa,
     reference_fa: .fa
     """
     if base_choice == 'univar':
-        base_vcf = os.path.join(UPLOAD_DIRECTORY, "univar.vcf")
+        base_vcf = univar_path()
         if not os.path.exists(base_vcf):
             return html.Div("❌ Univar SV catalog (univar.vcf) not found."), None
     else:
@@ -471,10 +477,10 @@ def run_truvari_pipeline(base_choice, base_vcf_uploaded, comp_vcf, reference_fa,
         base_vcf = os.path.abspath(base_vcf_uploaded)
     reference_fa = os.path.abspath(reference_fa)
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    run_dir = os.path.join(TRUVARI_OUTPUT_DIR, f"run_{ts}")
-    os.makedirs(run_dir, exist_ok=True)
+    run_dir = os.path.join(session_path(TRUVARI_OUTPUT_DIR), f"run_{ts}_{uuid.uuid4().hex[:6]}")
+    os.makedirs(run_dir, exist_ok=False)
     inputs_dir = os.path.join(run_dir, "inputs")
-    os.makedirs(inputs_dir, exist_ok=True)
+    os.makedirs(inputs_dir, exist_ok=False)
     output_dir = os.path.join(run_dir, "truvari_output")
     # Keep original input paths before copying them into the run folder
     base_original_path = os.path.abspath(base_vcf)
@@ -667,14 +673,18 @@ def run_truvari_pipeline(base_choice, base_vcf_uploaded, comp_vcf, reference_fa,
             onref_vcf = os.path.join(run_dir, "comp.onref.vcf.gz")
             _run(["bcftools", "view", "-R", bed_gz, "-Oz", "-o", onref_vcf, comp_clean], logf)
 
-            # 6) GT header ekle
-            logf.write("🔧 Adding GT header to COMP VCF\n")
-            hdr_file = os.path.join(run_dir, "add.hdr")
-            with open(hdr_file, "w") as f:
-                f.write('##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n')
-            hdrfix_vcf = os.path.join(run_dir, "comp.onref.hdrfix.vcf.gz")
-            _run(["bcftools", "annotate", "-h", hdr_file, "-Oz", "-o", hdrfix_vcf, onref_vcf], logf)
-            _run(["tabix", "-f", "-p", "vcf", hdrfix_vcf], logf)
+            # 6) GT header ekle (yalnızca eksikse)
+            hdrchk = subprocess.run(["bcftools", "view", "-h", onref_vcf], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if "##FORMAT=<ID=GT" not in hdrchk.stdout:
+                logf.write("🔧 Adding GT header to COMP VCF\n")
+                hdr_file = os.path.join(run_dir, "add.hdr")
+                with open(hdr_file, "w") as f:
+                    f.write('##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n')
+                hdrfix_vcf = os.path.join(run_dir, "comp.onref.hdrfix.vcf.gz")
+                _run(["bcftools", "annotate", "-h", hdr_file, "-Oz", "-o", hdrfix_vcf, onref_vcf], logf)
+                _run(["tabix", "-f", "-p", "vcf", hdrfix_vcf], logf)
+            else:
+                hdrfix_vcf = onref_vcf
 
             # 7) Reheader
             logf.write("🔧 Reheader with .fai chrom names\n")
@@ -687,12 +697,19 @@ def run_truvari_pipeline(base_choice, base_vcf_uploaded, comp_vcf, reference_fa,
             _run(["bcftools", "sort", "-T", os.path.join(run_dir, "tmp"), "-Oz", "-o", final_sorted, rehead_vcf], logf)
             _run(["tabix", "-f", "-p", "vcf", final_sorted], logf)
 
-            # 9) chr1..22,X,Y
-            logf.write("🔧 Filtering COMP to chr1..22,X,Y\n")
+            # 9) chr1..22,X,Y (or 1..22,X,Y matching reference .fai)
+            logf.write("🔧 Filtering COMP to canonical chromosomes\n")
             final_main = os.path.join(run_dir, "comp.main.vcf.gz")
-            chr_list = ",".join([f"chr{i}" for i in range(1, 23)] + ["chrX", "chrY"])
-            _run(["bcftools", "view", "-r", chr_list, "-Oz", "-o", final_main, final_sorted], logf)
-            _run(["tabix", "-f", "-p", "vcf", final_main], logf)
+            with open(fai_path, "r") as ff:
+                fai_names = {ln.split("\t")[0] for ln in ff if ln.strip()}
+            pref_chr = [f"chr{i}" for i in range(1, 23)] + ["chrX", "chrY"]
+            pref_nochr = [str(i) for i in range(1, 23)] + ["X", "Y"]
+            chr_candidates = [c for c in pref_chr if c in fai_names] or [c for c in pref_nochr if c in fai_names]
+            if chr_candidates:
+                _run(["bcftools", "view", "-r", ",".join(chr_candidates), "-Oz", "-o", final_main, final_sorted], logf)
+                _run(["tabix", "-f", "-p", "vcf", final_main], logf)
+            else:
+                final_main = final_sorted
 
             
             # 🔧 Reheader BASE with .fai  (contig length lines için)
@@ -717,7 +734,7 @@ def run_truvari_pipeline(base_choice, base_vcf_uploaded, comp_vcf, reference_fa,
             comp_vcf_final   = os.path.abspath(final_main)
             output_dir_abs   = os.path.abspath(output_dir)
 
-            # Önce 'truvari' binary denenir, yoksa -m truvari.bench
+            # Prefer the CLI, with the equivalent Python entry point as fallback.
             try_cmd = ["truvari", "bench",
                        "-b", base_vcf_final,
                        "-c", comp_vcf_final,
@@ -735,32 +752,13 @@ def run_truvari_pipeline(base_choice, base_vcf_uploaded, comp_vcf, reference_fa,
             logf.write("Running:\n" + " ".join(try_cmd) + "\n")
             try:
                 _run(try_cmd, logf)
-            except subprocess.CalledProcessError:
-                # fallback: python -m truvari.bench
-                env = os.environ.copy()
-                app_parent = os.path.abspath(os.path.join(APP_ROOT, ".."))
-                env["PYTHONPATH"] = (env.get("PYTHONPATH", "") + os.pathsep + app_parent).strip(os.pathsep)
-                py_cmd = [sys.executable, "-m", "truvari.bench",
-                          "-b", base_vcf_final,
-                          "-c", comp_vcf_final,
-                          "-f", reference_fa_abs,
-                          "-o", output_dir_abs]
-                if params:
-                    for flag in ["--typeignore","--use-lev","--gtcomp","--passonly","--multimatch","--giabreport","--debug","--prog"]:
-                        if params.get(flag, False):
-                            py_cmd.append(flag)
-                    for key in ["--refdist","--pctsim","--pctsize","--pctovl","--sizemin","--sizefilt","--sizemax","--includebed","--no-ref","--bSample","--cSample"]:
-                        if key in params and params[key] not in [None, ""]:
-                            py_cmd += [key, str(params[key])]
-                logf.write("Fallback:\n" + " ".join(py_cmd) + "\n")
-                _run(py_cmd, logf, env=env)
+            except FileNotFoundError:
+                py_cmd = [sys.executable, "-m", "truvari", "bench", *try_cmd[2:]]
+                _run(py_cmd, logf)
 
-            # summary.json
             summary_json = os.path.join(output_dir_abs, "summary.json")
-            summary_data = {}
-            if os.path.exists(summary_json):
-                with open(summary_json) as f:
-                    summary_data = json.load(f)
+            if not os.path.isfile(summary_json):
+                raise FileNotFoundError("Truvari completed without producing summary.json.")
 
             return html.Div([
                 html.Div("✅ Truvari bench completed."),

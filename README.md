@@ -1,4 +1,6 @@
-# SV-EViz: Structural Variant Evaluation and Visualization Web Tool
+# SV-EViz · SV Evaluation & Visualization
+
+[Version 1.1.0](https://github.com/gamzemdn/SV-EViz-web-tool/releases/tag/v1.1.0) adds SVbenchmark support, genome-wide examples, and private browser workspaces. See the [changelog](CHANGELOG.md) and [release notes](docs/releases/v1.1.0.md).
 
 SV-EViz is a web-based platform for structural variant (SV) comparison, benchmarking, metric inspection, and visualization. It provides a graphical interface for commonly used SV analysis workflows and reduces the need to run multiple command-line tools manually.
 
@@ -7,6 +9,7 @@ SV-EViz integrates:
 - **SURVIVOR** for multi-caller SV consensus/merge generation
 - **Truvari** for query-versus-truth SV benchmarking
 - **EvalSVcallers** for caller-specific SV conversion and evaluation
+- **SVbenchmark** (`SVanalyzer v0.36`) for haplotype-alignment-based query-versus-truth SV benchmarking
 - Built-in visualization modules for SV summaries and genome-wide inspection
 
 A lightweight public version is available for interface testing:
@@ -21,10 +24,11 @@ https://sv-eviz-web-tool.onrender.com/
 ## Main Features
 
 - Web-based graphical interface for SV comparison and visualization
-- Support for three major SV workflows:
+- Support for four major SV workflows:
   - SURVIVOR merge
   - Truvari bench
   - EvalSVcallers conversion and evaluation
+  - SVbenchmark (SVanalyzer v0.36 `SVbenchmark`)
 - Module-specific input handling
 - Example datasets for quick testing
 - Interactive visualizations:
@@ -63,24 +67,24 @@ For local or server-based use, the following are recommended:
 | Memory | At least 8 GB RAM for small to medium examples; more for large WGS files |
 | Disk space | Depends on uploaded VCF, BED, FASTA, and generated output files |
 | Browser | Modern browser such as Chrome, Firefox, or Edge |
-| Reference FASTA | Required for Truvari benchmarking |
+| Reference FASTA | Required for Truvari and SVbenchmark benchmarking |
 
-Large reference FASTA files are not included in the repository because of their size. For Truvari analyses, users should place reference FASTA files in:
+Large reference FASTA files are not included in the repository because of their size. For Truvari and SVbenchmark analyses, users should place reference FASTA files in:
 
 ```bash
 uploaded_files/reference_files/
 ```
 
-For Docker use, this folder is mounted into the container through `docker-compose.yml`.
+For Docker use, this folder is mounted into the container through `docker-compose.yml`. Both tools also accept browser-uploaded FASTAs. Browser uploads and their indexes are private to that browser session. SV-EViz builds the index when needed.
 
 ---
 
-## Reference Genome Setup (Required for Truvari)
+## Reference Genome Setup (Required for Truvari & SVbenchmark)
 
-Truvari benchmarking requires a reference FASTA file matching the genome
+Truvari and SVbenchmark benchmarking require a reference FASTA file matching the genome
 build of your VCF files. Due to the file size (~3 GB per genome build),
 reference genomes are **not included** in this repository or the Docker
-image. You must download them locally before running Truvari.
+image. You must download them locally before running Truvari or SVbenchmark.
 
 ### Where to place reference files
 
@@ -126,18 +130,19 @@ GRCh38.fa  GRCh38.fa.fai
 hs37d5.fa  hs37d5.fa.fai
 ```
 
-When you open the Truvari tab in the web interface, the reference dropdown
+When you open the Truvari or SVbenchmark tab in the web interface, the reference dropdown
 should now list the available FASTA file(s). If the dropdown is empty,
 verify the files are placed directly in `uploaded_files/reference_files/`
-(not in a subdirectory) and have the `.fa` extension.
+(not in a subdirectory) and have the `.fa`, `.fasta`, or `.fna` extension.
 
 ### Why is the reference required?
 
 The Truvari pipeline uses `bcftools reheader -f <ref.fai>` to attach
 sequence dictionaries to base and comparison VCFs before sorting and
-benchmarking. Without a valid reference FASTA index, the reheader step
-fails and the sort step exits with code 255. Other modules of the
-application (SURVIVOR merging, EvalSVcallers, visualization) do **not**
+benchmarking. SVbenchmark uses the FASTA and `.fai` index to construct alternate
+haplotypes around each structural variant for `edlib-aligner` comparison. Without
+a valid reference FASTA index, indexing or alignment steps fail. Other modules of
+the application (SURVIVOR merging, EvalSVcallers, visualization) do **not**
 require the reference and will work without it.
 
 ### Note on Docker deployment
@@ -169,20 +174,26 @@ sudo docker compose up
 
 ### Direct Docker run
 
-When starting the published Docker image directly with docker run, placing the reference files in the host directory is not sufficient by itself. The directory must also be mounted into the container.
+Build the image from the release checkout. To use operator-installed FASTAs, mount the reference directory into the container.
 
 Run the following command from the root directory of the cloned repository:
 
 ```bash
+sudo docker build -t sveviz:1.1.0 .
 sudo docker run -d \
   --name sv-eviz \
   -p 8040:8040 \
-  -v "$(pwd)/uploaded_files/reference_files:/app/uploaded_files/reference_files:ro" \
-  maden21/sv-eviz:latest
+  -v "$(pwd)/uploaded_files/reference_files:/app/uploaded_files/reference_files:rw" \
+  sveviz:1.1.0
 ```
 
-Without this volume mount, the reference directory inside the container will
-be empty and no reference genome will appear in the Truvari dropdown.
+A writable operator reference mount allows automatic index creation. For a read-only mount, provide an up-to-date `.fai` beside each FASTA. Browser FASTA uploads use private storage and work with either mount mode. Without a reference mount, the operator dropdown has no installed references.
+
+### Browser session storage
+
+Each browser session has its own uploads, run files, and download links. The operator reference selector lists FASTAs installed in `uploaded_files/reference_files/`. The bundled example ZIP is public. Old download links created before session isolation have no session owner and must be regenerated. Before using a directory from an older deployment, verify that the shared reference selector contains only operator-approved FASTAs.
+
+Runtime data uses `uploaded_files/` by default. Set `SV_EVIZ_DATA_DIR` to use a different writable directory. All workers serving the same sessions must share this directory and the same Flask signing key. The app creates a private key file there on first start. For deployment-managed keys, set the same `SV_EVIZ_SECRET_KEY` for each worker. Keep that key private and retain the storage volume across restarts.
 
 ## Installation with Docker Compose
 
@@ -191,12 +202,13 @@ Clone the repository:
 ```bash
 git clone https://github.com/gamzemdn/SV-EViz-web-tool.git
 cd SV-EViz-web-tool
+git switch --detach v1.1.0
 ```
 
 Build the Docker image:
 
 ```bash
-sudo docker compose build --no-cache
+sudo docker compose build
 ```
 
 Run the application:
@@ -226,13 +238,18 @@ Manual installation is possible, but Docker is recommended because SV-EViz depen
 ```bash
 git clone https://github.com/gamzemdn/SV-EViz-web-tool.git
 cd SV-EViz-web-tool
+git switch --detach v1.1.0
 pip install -r requirements.txt
 python app.py
 ```
 
+For **SVbenchmark**, the system also requires Perl with `Log::Log4perl`, `edlib-aligner`, `bedtools`, `samtools`, and `SVanalyzer` `v0.36` (`SVbenchmark` and Perl modules bundled in [`SVanalyzer/`](SVanalyzer/)). These can be installed via Bioconda (`conda install -c bioconda svanalyzer`) or system packages (`bedtools`, `edlib-aligner`, `samtools`, `liblog-log4perl-perl`, `libmodule-build-perl`, `liblist-moreutils-perl`) followed by installing `SVanalyzer/`. You can set `SVANALYZER_BIN_DIR` if binaries live in a non-default environment.
+
 ---
 
 ## Example Data
+
+To run validation tests that need a reference, set `SV_EVIZ_TEST_FASTA` to an indexed GRCh38 FASTA. The default is `uploaded_files/reference_files/hg38.p12.fa`. The precomputed examples run without a local FASTA.
 
 Example input files are provided under the `example_data` directory to allow quick testing after installation.
 
@@ -243,11 +260,13 @@ example_data/
 ├── comparison/
 │   ├── survivor/
 │   ├── truvari/
-│   └── evalsvcallers/
+│   ├── evalsvcallers/
+│   └── svbenchmark/
 ├── visualization/
 │   ├── caller-truvari/
 │   ├── survivor/
-│   └── evalsvcallers/
+│   ├── evalsvcallers/
+│   └── svbenchmark/
 └── metrics/
 ```
 
@@ -256,8 +275,9 @@ These files allow users to test:
 - SURVIVOR merge using multiple caller VCF files
 - Truvari benchmarking using query/truth VCF files and optional BED input
 - EvalSVcallers conversion and evaluation
-- Visualization of caller-like VCF, SURVIVOR output, Truvari-compatible VCF, and EvalSVcallers-style output
-- Metric inspection using Truvari `summary.json` , `summary.txt` and EvalSVcallers `.eval.txt` outputs
+- SVbenchmark benchmarking using the full HG002 benchmark BED across chr1–chr22, chrX, and chrY. The Comparison, Visualization, and Metrics examples share the same native run. [Inputs, parameters, and verification](example_data/comparison/svbenchmark/full_genome/README.md)
+- Visualization of caller-like VCF, SURVIVOR output, Truvari-compatible VCF, EvalSVcallers-style output, and SVbenchmark output VCFs
+- Metric inspection using Truvari `summary.json` / `summary.txt`, EvalSVcallers `.eval.txt`, and SVbenchmark `.report` outputs
 
 Depending on the module, users can either upload their own files or use the provided example datasets to test the workflow.
 
@@ -270,20 +290,25 @@ Depending on the module, users can either upload their own files or use the prov
 | SURVIVOR | Multiple caller VCF files | CHROM, POS, ID, REF, ALT, QUAL, FILTER, INFO with SVTYPE | Merged/consensus VCF |
 | Truvari | BASE/truth VCF, COMP/query VCF, reference FASTA, optional BED | Sorted/indexed VCF-compatible SV records; reference FASTA | TP, FP, FN VCF outputs and `summary.json` |
 | EvalSVcallers | Caller VCF and selected reference truth set | Caller-compatible VCF with SVTYPE and SV coordinates | Converted VCF, TP/FP output, `.eval.txt` metrics |
-| Visualization | Caller-like, SURVIVOR, Truvari-compatible, or EvalSVcallers-style VCF files | SVTYPE in INFO for type-based plots; SVLEN or END for length-based plots | Interactive visual summaries |
-| Metrics | Truvari `summary.json` or EvalSVcallers `.eval.txt` | Tool-specific metric output file | Parsed tables and metric plots |
+| SVbenchmark | Truth VCF, Test VCF, reference FASTA (`.fai`), optional BED | Sequence-resolved SVs (`REF`/`ALT`) or `<DEL>` with `END=`; symbolic `<INS>`, `<DUP>`, `<INV>`, `BND` are skipped by distance comparison and written to FP/FN | `svbenchmark.report`, FP/FN VCFs, `.distances`, derived DTP/PTP VCFs |
+| Visualization | Caller-like, SURVIVOR, Truvari-compatible, EvalSVcallers-style, or SVbenchmark output VCFs | SVTYPE in INFO (or inferred from REF/ALT) for type plots; SVLEN or END for length plots | Interactive visual summaries |
+| Metrics | Truvari `summary.json`/`summary.txt`, EvalSVcallers `.eval.txt`, or SVbenchmark `.report` | Tool-specific metric output file | Parsed tables and metric plots |
 
 ---
 
 ## Important Input Notes
 
-- SVTYPE should be present in the INFO field for full type-based visualization.
+- SVTYPE should be present in the INFO field for full type-based visualization (SVbenchmark headerless FP/FN records infer `SVTYPE` when missing).
 - SVLEN or END is recommended for length-based plots.
 - Generic VCF files may work in the Visualization tab but may not be valid for Comparison or Metrics workflows.
 - The Comparison tab requires workflow-specific inputs, such as:
   - multiple caller VCFs for SURVIVOR,
-  - query/truth VCF pairs for Truvari or EvalSVcallers.
+  - query/truth VCF pairs for Truvari, EvalSVcallers, or SVbenchmark.
 - The Metrics tab requires pre-computed metric files, not generic VCF files.
+- For **SVbenchmark (`v0.36`)**, `--minsize` evaluates truth variants with size `>= minsize` and test variants with size `> minsize`. For symbolic deletions, `END` enables alignment and `SVLEN`, when supplied, controls size eligibility. `--testfilter` and `--truthfilter` accept a single exact FILTER token such as `PASS`. The value `0` leaves a filter unset, as in the native CLI. Unresolved symbolic records such as `<DUP>`, `<INV>`, `<INS>` without a sequence, and BND may count as FP or FN when the filters and size thresholds include them.
+- SVbenchmark Circos opens with a histogram of variant starts in 10 Mb bins. Colors show variant types, and DTP and PTP use separate rings with the same count scale. Choose **Variant points** to see individual coordinates, SVTYPE, signed SVLEN, and category, or to use the zoom and reset controls. Both views support chromosome, SV type, and track filters. The example uses indexed GRCh38 contig lengths. If an uploaded VCF lacks a contig length, the sector spans to its final record. SVbenchmark count plots retain breakends when present. Other Circos sources use the existing assembly heuristic.
+- In Visualization, **Filter by Variant Type** also applies to the Clustergram for loaded examples and uploads. A single selected type is shown as a column of per-chromosome counts.
+
 
 ---
 
@@ -295,13 +320,10 @@ A typical run folder may contain:
 
 ```text
 inputs/
-tables/
-figures/
 downloads/
-runtime_memory_info.txt
 ```
 
-Generated outputs include:
+ZIP contents include the run files and the generated tables and figures:
 
 - Uploaded input files used for the run
 - Tool-generated output files
@@ -351,6 +373,7 @@ Highlighted points indicate variants exceeding the selected threshold.
 | SURVIVOR merge | Prepare file list, define parameters, run command, locate output manually | Upload VCFs, select parameters, run from interface |
 | Truvari benchmarking | Prepare query/truth VCFs, provide reference FASTA, define parameters, run command manually | Select files, provide reference FASTA, optional BED, run from interface |
 | EvalSVcallers benchmarking | Select caller-specific converter, run conversion script, run evaluation, parse metrics manually | Select caller type, upload files, run conversion/evaluation, view parsed metrics |
+| SVbenchmark benchmarking | Prepare unique IDs/FASTA, run `SVbenchmark`, inspect `.report`/FP/FN/`.distances` | Select truth/test VCFs, reference FASTA, optional BED, run from interface |
 | Visualization | Write or reuse separate plotting scripts | Use built-in visualization tab |
 | Metric summary | Parse tool-specific output files manually | View harmonized tables and plots |
 
@@ -389,10 +412,12 @@ SV-EViz-web-tool/
 │   ├── survivor_output/
 │   ├── evalsvcallers_output/
 │   ├── truvari_output/
+│   ├── svbenchmark_output/
 │   ├── visualization_output/
 │   └── metrics_output/
 ├── EvalSVcallers-master/
-└── SURVIVOR/
+├── SURVIVOR/
+└── SVanalyzer/
 ```
 
 ---
@@ -442,7 +467,7 @@ Then restart:
 sudo docker compose up
 ```
 
-### Reference FASTA not listed in Truvari
+### Reference FASTA not listed in Truvari or SVbenchmark
 
 Make sure the FASTA file and its `.fai` index are placed directly inside:
 
@@ -488,6 +513,13 @@ English, A.C., Menon, V.K., Gibbs, R.A., Metcalf, G.A., Sedlazeck, F.J., and oth
 https://doi.org/10.1186/s13059-022-02840-6  
 
 GitHub: https://github.com/ACEnglish/truvari
+
+### SVbenchmark (SVanalyzer)
+
+Hansen, N.F.
+SVanalyzer (`v0.36`, `SVbenchmark` / `svanalyzer benchmark`): Structural variant haplotype-alignment comparison and benchmarking toolkit, National Human Genome Research Institute (NHGRI).
+
+GitHub: https://github.com/nhansen/SVanalyzer
 
 ---
 

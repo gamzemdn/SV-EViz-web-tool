@@ -1,5 +1,7 @@
 from dash import Dash, html, dcc, Input, Output, State, ctx, get_asset_url, callback_context
-import dash_bio as dashbio
+import html as html_lib
+import math
+import threading
 import datetime
 import dash_bootstrap_components as dbc
 from dash_bootstrap_templates import load_figure_template
@@ -7,8 +9,7 @@ from dash.dependencies import MATCH
 from dash import no_update
 import dash
 import flask
-import time 
-import plotly.express as px
+import time
 import tempfile
 import io
 import uuid
@@ -17,11 +18,33 @@ import re
 import base64
 import json
 import zipfile
-import plotly.graph_objects as go  # ← EK
 import pandas as pd
+
+# Import visualize_functions BEFORE plotly/dash_bio so the Plotly 6.x binary array patch is active
+from layouts.visualize_functions import (
+    plot_circos,
+    plot_manhattan,
+    plot_manhattan_svlen,
+    plot_clustergram,
+    plot_sankey,
+    load_vcf_dataframe,
+    update_tracks as viz_update_tracks,
+    vcf_to_circos_json,
+    detect_genome_version,
+    save_file as viz_save_file,
+    get_variant_extraction_status,
+    parse_uploaded_vcf,
+    extract_variant_types,
+    sort_chromosomes,
+    plot_vcf_data,
+)
+import plotly.express as px
+import plotly.graph_objects as go  # ← EK
+import dash_bio as dashbio
+from dash_bio import Clustergram
+from layouts.workspace_storage import DATA_ROOT, configure_workspace_sessions, is_under, owned_file, session_path, univar_path
 from layouts.export_utils import create_run_export_package, make_zip_download_card
 from pathlib import Path
-from dash_bio import Clustergram
 from layouts.example_workflows import (
     get_comparison_example_panel,
     get_visualization_example_panel,
@@ -33,37 +56,85 @@ from layouts.evalsvcallers_layout import get_evalsvcallers_layout
 from layouts.visualize_layout import get_visualize_layout, get_manhattan_controls
 from layouts.metrics_layout import get_metrics_layout
 from layouts.truvari_layout import get_truvari_layout
-from layouts.truvari_functions import save_uploaded_file, save_uploaded_reference_file, get_reference_options, run_truvari_pipeline,_open_any,_parse_vcf_record,_hex_to_rgba,vcf_to_circos_json_truvari,update_tracks,plot_manhattan_truvari
+from layouts.truvari_functions import (
+    save_uploaded_file,
+    save_uploaded_reference_file,
+    get_reference_options,
+    run_truvari_pipeline,
+    _open_any,
+    _parse_vcf_record,
+    _hex_to_rgba,
+    vcf_to_circos_json_truvari,
+    update_tracks as truvari_update_tracks,
+    plot_manhattan_truvari,
+)
+from layouts.svbenchmark_layout import get_svbenchmark_layout
+from layouts.svbenchmark_functions import (
+    SVBENCHMARK_OUTPUT_DIR,
+    save_svb_uploaded_file,
+    run_svbenchmark_pipeline,
+    build_svbenchmark_comparison_outputs,
+    build_svbenchmark_circos_data,
+    build_svbenchmark_circos_panel,
+    svbenchmark_circos_graph,
+    svbenchmark_artifact_category,
+    svbenchmark_circos_figure,
+    plot_manhattan_svbenchmark,
+    _load_and_tag_svbenchmark,
+)
 from layouts.survivor_functions import parse_uploaded_files as parse_survivor_uploaded_files, prepare_vcf_files_for_merge, run_survivor_merge, get_merge_preview
 from layouts.evalsvcallers_functions import (
-    save_file, save_custom_reference_file, parse_uploaded_files as parse_eval_uploaded_files,
-    run_conversion, run_evaluation
+    EVAL_RAW_UPLOAD_DIR,
+    save_file as eval_save_file,
+    save_custom_reference_file,
+    save_eval_custom_reference,
+    run_conversion,
+    run_evaluation,
 )
-from layouts.visualize_functions import (plot_circos, plot_manhattan, plot_manhattan_svlen, plot_clustergram, plot_sankey,load_vcf_dataframe, update_tracks, vcf_to_circos_json, detect_genome_version, save_file, get_variant_extraction_status, parse_uploaded_vcf, extract_variant_types, plot_vcf_data, serve_file_for_download)
 from layouts.metrics_functions import (
     parse_contents, parse_reference_normal, parse_reference_na12878,
-    parse_caller_vcf, parse_intersection_vcf, calculate_metrics_explicit,get_survivor_upload_section,get_truvari_upload_section, get_evalsvcallers_upload_section,parse_truvari_file, generate_truvari_visuals, parse_evalsvcallers_file, generate_evalsvcallers_visuals,process_survivor_metrics_from_content, generate_survivor_visuals)
-import plotly.express as px
+    parse_caller_vcf, parse_intersection_vcf, calculate_metrics_explicit,
+    get_survivor_upload_section, get_truvari_upload_section,
+    get_evalsvcallers_upload_section, get_svbenchmark_upload_section,
+    parse_truvari_file, generate_truvari_visuals,
+    parse_evalsvcallers_file, generate_evalsvcallers_visuals,
+    parse_svbenchmark_file, generate_svbenchmark_visuals,
+    process_survivor_metrics_from_content, generate_survivor_visuals
+)
 from dash import dash_table
-import time
 import tracemalloc
 import resource
 
-UPLOAD_DIRECTORY = "./uploaded_files/"
-
 APP_ROOT = os.path.dirname(os.path.realpath(__file__))
+UPLOAD_DIRECTORY = str(DATA_ROOT)
+REFERENCE_FILES_DIR = os.path.abspath(os.path.join(UPLOAD_DIRECTORY, "reference_files"))
+os.makedirs(REFERENCE_FILES_DIR, exist_ok=True)
+EX_ZIP_LOCK = threading.Lock()
 
 EXAMPLE_DATA_DIR = os.path.abspath(os.path.join(APP_ROOT, "example_data"))
 EXAMPLE_DOWNLOAD_DIR = os.path.abspath(os.path.join(UPLOAD_DIRECTORY, "example_downloads"))
 os.makedirs(EXAMPLE_DOWNLOAD_DIR, exist_ok=True)
 
-SURVIVOR_OUTPUT_DIR= os.path.join(UPLOAD_DIRECTORY, "survivor_output")
+SURVIVOR_OUTPUT_DIR = os.path.join(UPLOAD_DIRECTORY, "survivor_output")
 EVAL_OUTPUT_DIR = os.path.join(UPLOAD_DIRECTORY, "evalsvcallers_output")
 VISUALIZATION_OUTPUT_DIR = os.path.join(UPLOAD_DIRECTORY, "visualization_output")
 TRUVARI_OUTPUT_DIR = os.path.join(UPLOAD_DIRECTORY, "truvari_output")
 os.makedirs(TRUVARI_OUTPUT_DIR, exist_ok=True)
 METRICS_OUTPUT_DIR = os.path.join(UPLOAD_DIRECTORY, "metrics_output")
 os.makedirs(METRICS_OUTPUT_DIR, exist_ok=True)
+
+
+def _operator_reference(path):
+    if not is_under(path, REFERENCE_FILES_DIR):
+        raise ValueError("Access denied: reference FASTA is outside reference_files/.")
+    reference = Path(path).resolve()
+    if (reference.parent != Path(REFERENCE_FILES_DIR).resolve()
+            or reference.suffix.lower() not in {".fa", ".fasta", ".fna"}
+            or not reference.is_file()):
+        raise ValueError("Select an available reference FASTA from reference_files/.")
+    return str(reference)
+
+
 app_directory = os.path.abspath(os.path.join(
         os.path.dirname(os.path.realpath(__file__)),
         os.pardir,
@@ -72,7 +143,10 @@ app_directory = os.path.abspath(os.path.join(
 
 assets_directory = os.path.join(app_directory, 'assets')
 #load_figure_template('LITERA')
-app = Dash(__name__, suppress_callback_exceptions=True, external_stylesheets=[dbc.themes.BOOTSTRAP],title="SV Eval & Viz")
+APP_TITLE = "SV Evaluation & Visualization"
+app = Dash(__name__, suppress_callback_exceptions=True, external_stylesheets=[dbc.themes.BOOTSTRAP], title=APP_TITLE)
+server = app.server
+configure_workspace_sessions(server)
 active_tab_style = {
     'background': 'linear-gradient(90deg, #0984e3 0%, #74b9ff 100%)',
     'color': 'white',
@@ -111,7 +185,7 @@ app.layout = dbc.Container([
                 dbc.Col(
                     html.Div(
                         html.H2(
-                            "SV Eval & Viz",
+                            APP_TITLE,
                             style={
                                 'textAlign': 'center',
                                 'fontSize': '24px',
@@ -243,6 +317,18 @@ def eval_qual_label(val):
     Input("tru-manhattan-slider", "value")
 )
 def tru_qual_label(val):
+    if val is None:
+        return ""
+    return f"Threshold {val} ≈ QUAL ≥ {int(val * 200)}"
+
+
+@app.callback(
+    Output("svb-qual-threshold-label", "children"),
+    Input("svb-manhattan-slider", "value")
+)
+def svb_qual_label(val):
+    if val is None:
+        return ""
     return f"Threshold {val} ≈ QUAL ≥ {int(val * 200)}"
 @app.callback(
     [Output('left-extra', 'children'),
@@ -254,7 +340,7 @@ def update_layout(active_tab):
         return get_welcome_example_panel(), html.Div([
             html.Div([
                 html.H2(
-                    "Welcome to SV Eval & Viz",
+                    f"Welcome to {APP_TITLE}",
                     style={
                         'fontSize': '26px',
                         'fontWeight': 'bold',
@@ -317,13 +403,14 @@ def update_layout(active_tab):
                             dbc.CardBody([
                                 html.P(
                                     "This module allows comparison and benchmarking of SV caller outputs using "
-                                    "SURVIVOR, EvalSVcallers, and Truvari.",
+                                    "SURVIVOR, EvalSVcallers, Truvari, and SVbenchmark.",
                                     style={'fontSize': '14px'}
                                 ),
                                 html.Ul([
                                     html.Li("SURVIVOR: merge/consensus generation from multiple caller VCF files."),
                                     html.Li("EvalSVcallers: conversion and evaluation of SV caller outputs against a reference set."),
-                                    html.Li("Truvari: benchmarking of BASE and COMP VCF files using a selected reference FASTA.")
+                                    html.Li("Truvari: benchmarking of BASE and COMP VCF files using a selected reference FASTA."),
+                                    html.Li("SVbenchmark: sequence-based alternate-haplotype alignment benchmarking (SVanalyzer) of TRUTH and TEST VCF files using a selected reference FASTA.")
                                 ], style={'fontSize': '13px'})
                             ])
                         ], className="mb-3"),
@@ -339,7 +426,7 @@ def update_layout(active_tab):
                             dbc.CardBody([
                                 html.P(
                                     "This module generates visual summaries from caller, SURVIVOR, EvalSVcallers, "
-                                    "or Truvari-compatible VCF files.",
+                                    "Truvari-compatible, or SVbenchmark VCF files.",
                                     style={'fontSize': '14px'}
                                 ),
                                 html.Ul([
@@ -366,7 +453,8 @@ def update_layout(active_tab):
                                 ),
                                 html.Ul([
                                     html.Li("EvalSVcallers: upload .eval.txt files to inspect precision, recall, and F1-score outputs."),
-                                    html.Li("Truvari: upload summary.json or summary.txt files to visualize benchmarking metrics.")
+                                    html.Li("Truvari: upload summary.json or summary.txt files to visualize benchmarking metrics."),
+                                    html.Li("SVbenchmark: upload .report files to inspect DTP, PTP, FP, FN, Precision, Recall, and F1.")
                                 ], style={'fontSize': '13px'})
                             ])
                         ], className="mb-3"),
@@ -392,8 +480,8 @@ def update_layout(active_tab):
                             html.Li("VCF files should contain standard SV fields such as CHROM, POS, ID, REF, ALT, QUAL, FILTER, and INFO."),
                             html.Li("SVTYPE should be available in the INFO field for type-based visualizations."),
                             html.Li("SVLEN or END should be available for length-based plots and size-based interpretation."),
-                            html.Li("For Truvari, a reference FASTA file must be selected from the reference folder or uploaded if upload mode is enabled."),
-                            html.Li("For BED-restricted Truvari analyses, a .bed or .bed.gz file can optionally be provided.")
+                            html.Li("For Truvari and SVbenchmark, a reference FASTA file must be selected from the reference folder or uploaded if upload mode is enabled."),
+                            html.Li("For BED-restricted Truvari and SVbenchmark analyses, a .bed or .bed.gz file can optionally be provided.")
                         ], style={'marginBottom': '0px'})
                     ],
                     color="light",
@@ -407,15 +495,15 @@ def update_layout(active_tab):
                 dbc.Alert(
                     [
                         html.Div(
-                            "Reference genome note for Truvari",
+                            "Reference genome note for Truvari and SVbenchmark",
                             style={'fontWeight': 'bold', 'marginBottom': '5px'}
                         ),
                         html.Div(
-                            "Truvari requires a reference FASTA file that matches the genome build of the input VCF files. "
+                            "Truvari and SVbenchmark require a reference FASTA file that matches the genome build of the input VCF files. "
                             "Because reference genomes are large, they are not bundled with the application, Docker image, "
                             "or example datasets. To use the 'Select from reference folder' option, users must place the "
                             "reference FASTA file and its .fai index inside uploaded_files/reference_files/. "
-                            "Only FASTA files available in this folder are displayed in the Truvari reference genome dropdown. "
+                            "Only FASTA files available in this folder are displayed in the reference genome dropdown. "
                             "Alternatively, users can use the upload mode to provide a custom reference FASTA file; however, "
                             "users should note that uploading a large reference genome through the browser may take considerably longer. "
                             "Links for downloading GRCh37 and GRCh38 reference genomes are provided on the GitHub repository page."
@@ -477,8 +565,8 @@ def update_layout(active_tab):
                 options=[
                     {'label': 'Caller / Truvari', 'value': 'caller'},
                     {'label': 'SURVIVOR', 'value': 'survivor'},
-                    {'label': 'EvalSVcallers', 'value': 'evalsvcallers'}
-                   # {'label': 'Truvari', 'value': 'survivor'}
+                    {'label': 'EvalSVcallers', 'value': 'evalsvcallers'},
+                    {'label': 'SVbenchmark', 'value': 'svbenchmark'}
                 ],
                 value='caller',
                 labelStyle={'display': 'block', 'fontFamily': '\"Times New Roman\", Times, serif'}
@@ -514,7 +602,7 @@ def update_layout(active_tab):
             get_visualization_example_panel(),
             dcc.Store(id='selected-input-source', data=""),
             dcc.Store(id='uploaded-file-path', data=""),
-            dcc.Store(id='filtered-data', data=""),
+            dcc.Store(id='filtered-data'),
             dcc.Store(id='visualization-run-dir', data="")
            
         ])
@@ -534,6 +622,7 @@ def update_layout(active_tab):
                   #  {'label': 'SURVIVOR', 'value': 'survivor'},
                     {'label': 'EvalSVcallers', 'value': 'evalsvcallers'},
                     {'label': 'Truvari', 'value': 'truvari'},
+                    {'label': 'SVbenchmark', 'value': 'svbenchmark'},
                 ],
                 value=None,
                 labelStyle={'display': 'block', 'fontFamily': '\"Times New Roman\", Times, serif'}
@@ -557,18 +646,20 @@ def update_layout(active_tab):
                     options=[
                         {'label': 'SURVIVOR', 'value': 'survivor'},
                         {'label': 'EvalSVcallers', 'value': 'evalsvcallers'},
-                        {'label': 'Truvari', 'value': 'truvari'} 
+                        {'label': 'Truvari', 'value': 'truvari'},
+                        {'label': 'SVbenchmark', 'value': 'svbenchmark'}
                     ],
                     value=None,
                     inline=True,
-                    labelStyle={'marginRight': '20px', 'marginLeft': '20px','fontFamily': '"Times New Roman", Times, serif'}
+                    labelStyle={'marginRight': '14px', 'marginLeft': '6px', 'fontFamily': '"Times New Roman", Times, serif'}
                 )
-            ], style={'whiteSpace': 'nowrap'}),
+            ], style={'display': 'flex', 'flexWrap': 'wrap', 'rowGap': '4px'}),
             get_comparison_example_panel(),
     
             html.Div(id="survivor-params-container", children=get_survivor_layout(), style={'display': 'none'}),
             html.Div(id="evalsvcallers-params-container", children=get_evalsvcallers_layout(), style={'display': 'none'}),
-            html.Div(id="truvari-params-container", children=get_truvari_layout(), style={'display': 'none'})
+            html.Div(id="truvari-params-container", children=get_truvari_layout(), style={'display': 'none'}),
+            html.Div(id="svbenchmark-params-container", children=get_svbenchmark_layout(), style={'display': 'none'})
         ], style={'width': '100%', 'display': 'inline-block', 'verticalAlign': 'top'})
 
     
@@ -576,11 +667,13 @@ def update_layout(active_tab):
             dcc.Store(id='survivor-results-store', data=None),
             dcc.Store(id='evalsvcallers-results-store', data=None),
 
-            dcc.Store(id="merged-path-store"), #survivor
+            dcc.Store(id='merged-path-store'), #survivor
             dcc.Store(id='converted-file-store'), #evalsvcallers
-            dcc.Store(id="tp-fp-file-store"),
-            dcc.Store(id="metrics-file-store"),
+            dcc.Store(id='eval-custom-ref-store', data=None),
+            dcc.Store(id='tp-fp-file-store'),
+            dcc.Store(id='metrics-file-store'),
             dcc.Store(id='survivor-uploaded-paths', data=[]), #uploaded-files-list #converted-files-list
+            dcc.Store(id='truvari-paths-store', data=None),
            # dcc.Store(id='survivor-uploaded-paths-ref', data=[]),#reference_upload_section
        
             html.Div(id='tru-base-upload-info', style={'marginTop': '0px'}),
@@ -610,6 +703,30 @@ def update_layout(active_tab):
             html.Div(id='tru-output-list', style={'marginTop': '0px'}),
             dcc.Store(id='truvari-uploaded-vcf-paths'),
 
+            dcc.Store(id='svbenchmark-paths-store', data=None),
+            html.Div(id='svb-truth-upload-info', style={'marginTop': '0px'}),
+            html.Div(id='svb-test-upload-info', style={'marginTop': '0px'}),
+            dcc.Loading(
+                id='svb-ref-upload-loading',
+                type='circle',
+                children=html.Div(
+                    id='svb-ref-upload-info',
+                    children=html.Div(
+                        "",
+                        style={
+                            "color": "gray",
+                            "fontSize": "12px",
+                            "fontFamily": '"Times New Roman", Times, serif',
+                            "marginTop": "5px"
+                        }
+                    ),
+                    style={
+                        'marginTop': '8px',
+                        'fontFamily': '"Times New Roman", Times, serif'
+                    }
+                )
+            ),
+
             
             html.Div(id='eval-output-ref', style={'marginTop': '20px'}),
             # Output area
@@ -622,7 +739,10 @@ def update_layout(active_tab):
                     html.Div(id='eval-output-list', style={'marginTop': '10px', 'fontFamily': '"Times New Roman", Times, serif'}),
                     html.Div(id='tru-status', style={'marginTop': '10px'}),
                     html.Div(id="truvari-metrics-preview", style={"marginTop": "10px"}),
-                    html.Div(id='truvari-visual-output', style={"marginTop": "10px"})
+                    html.Div(id='truvari-visual-output', style={"marginTop": "10px"}),
+                    html.Div(id='svb-status', style={'marginTop': '10px'}),
+                    html.Div(id="svbenchmark-metrics-preview", style={"marginTop": "10px"}),
+                    html.Div(id='svbenchmark-visual-output', style={"marginTop": "10px"})
 
                 ])
                 
@@ -663,6 +783,19 @@ def update_layout(active_tab):
                     ],
                     style={'display': 'none'}
                 )
+            ),
+
+            dcc.Loading(
+                id="loading-svbenchmark-example-output",
+                type="circle",
+                fullscreen=False,
+                children=html.Div(
+                    id='svbenchmark-visuals-container',
+                    children=[
+                        html.Div(id='svbenchmark-output-list')
+                    ],
+                    style={'display': 'none'}
+                )
             )
         ])
         return left_column, right_column
@@ -674,30 +807,36 @@ def update_layout(active_tab):
     Output('survivor-visuals-container', 'style'),
     Output('evalsvcallers-visuals-container', 'style'),
     Output('truvari-visuals-container', 'style'),
+    Output('svbenchmark-visuals-container', 'style'),
     Input('comparison-type', 'value')
 )
 def toggle_visuals(selected_source):
     if selected_source == 'survivor':
-        return {'display': 'block'}, {'display': 'none'}, {'display': 'none'}
+        return {'display': 'block'}, {'display': 'none'}, {'display': 'none'}, {'display': 'none'}
     elif selected_source == 'evalsvcallers':
-        return {'display': 'none'}, {'display': 'block'}, {'display': 'none'}
+        return {'display': 'none'}, {'display': 'block'}, {'display': 'none'}, {'display': 'none'}
     elif selected_source == 'truvari':
-        return {'display': 'none'}, {'display': 'none'}, {'display': 'block'}
-    return {'display': 'none'}, {'display': 'none'}, {'display': 'none'}
+        return {'display': 'none'}, {'display': 'none'}, {'display': 'block'}, {'display': 'none'}
+    elif selected_source == 'svbenchmark':
+        return {'display': 'none'}, {'display': 'none'}, {'display': 'none'}, {'display': 'block'}
+    return {'display': 'none'}, {'display': 'none'}, {'display': 'none'}, {'display': 'none'}
 @app.callback(
     Output('survivor-params-container', 'style'),
     Output('evalsvcallers-params-container', 'style'),
     Output('truvari-params-container', 'style'),  # ✅ yeni çıktı
+    Output('svbenchmark-params-container', 'style'),
     Input('comparison-type', 'value'),
 )
 def toggle_param_layout(selected_tool):
     if selected_tool == 'survivor':
-        return {'display': 'block'}, {'display': 'none'},{'display': 'none'}
+        return {'display': 'block'}, {'display': 'none'}, {'display': 'none'}, {'display': 'none'}
     elif selected_tool == 'evalsvcallers':
-        return {'display': 'none'}, {'display': 'block'}, {'display': 'none'}
+        return {'display': 'none'}, {'display': 'block'}, {'display': 'none'}, {'display': 'none'}
     elif selected_tool == 'truvari':
-        return {'display': 'none'}, {'display': 'none'}, {'display': 'block'}
-    return {'display': 'none'}, {'display': 'none'}, {'display': 'none'}
+        return {'display': 'none'}, {'display': 'none'}, {'display': 'block'}, {'display': 'none'}
+    elif selected_tool == 'svbenchmark':
+        return {'display': 'none'}, {'display': 'none'}, {'display': 'none'}, {'display': 'block'}
+    return {'display': 'none'}, {'display': 'none'}, {'display': 'none'}, {'display': 'none'}
 @app.callback(
     Output('converted-file-store', 'data', allow_duplicate=True),
     Output('tp-fp-file-store', 'data', allow_duplicate=True),
@@ -713,6 +852,13 @@ def toggle_param_layout(selected_tool):
     Output('evalsvcallers-visuals-container', 'children', allow_duplicate=True),
     Output('truvari-metrics-preview', 'children', allow_duplicate=True),
     Output('truvari-visual-output', 'children', allow_duplicate=True),
+    Output('truvari-paths-store', 'data', allow_duplicate=True),
+    Output('eval-custom-ref-store', 'data', allow_duplicate=True),
+    Output('svbenchmark-output-list', 'children', allow_duplicate=True),
+    Output('svb-status', 'children', allow_duplicate=True),
+    Output('svbenchmark-metrics-preview', 'children', allow_duplicate=True),
+    Output('svbenchmark-visual-output', 'children', allow_duplicate=True),
+    Output('svbenchmark-paths-store', 'data', allow_duplicate=True),
  #   Output('eval-preview-card', 'children', allow_duplicate=True),
  #   Output('eval-visuals-output', 'children', allow_duplicate=True),
  #   Output('eval-clustergram-output', 'children', allow_duplicate=True),
@@ -721,8 +867,8 @@ def toggle_param_layout(selected_tool):
  #   Output('preview-card', 'children', allow_duplicate=True),
  #   Output('visuals-output', 'children', allow_duplicate=True),
   #  Output('clustergram-output', 'children', allow_duplicate=True),
-  #  Output('circos-output', 'children', allow_duplicate=True),
-  #  Output('manhattan-output', 'children', allow_duplicate=True),
+ #   Output('circos-output', 'children', allow_duplicate=True),
+ #   Output('manhattan-output', 'children', allow_duplicate=True),
     Input('comparison-type', 'value'),
     prevent_initial_call=True
 )
@@ -745,7 +891,14 @@ def reset_all_outputs(selected_tool):
         [],          # evalsvcallers-visuals-container
 
         html.Div(),  # truvari-metrics-preview
-        html.Div()   # truvari-visual-output
+        html.Div(),  # truvari-visual-output
+        None,        # truvari-paths-store
+        None,        # eval-custom-ref-store
+        html.Div(),  # svbenchmark-output-list
+        html.Div(),  # svb-status
+        html.Div(),  # svbenchmark-metrics-preview
+        html.Div(),  # svbenchmark-visual-output
+        None         # svbenchmark-paths-store
     )       
 ################### SURVIVOR FUNCTIONS ########################
 @app.callback(
@@ -766,6 +919,29 @@ def clear_survivor_status_on_switch(tool):
     return html.Div()  
 
 @app.callback(
+    Output('surv-manhattan-selector', 'options'),
+    Output('surv-manhattan-slider', 'max'),
+    Output('surv-manhattan-slider', 'marks'),
+    Input('merged-path-store', 'data'),
+    State('comparison-type', 'value'),
+)
+def update_surv_manhattan_controls(merged_path, comparison_type):
+    if comparison_type != 'survivor' or not owned_file(merged_path, SURVIVOR_OUTPUT_DIR):
+        raise dash.exceptions.PreventUpdate
+
+    df = load_vcf_dataframe(merged_path, "survivor")
+    if df is None or df.empty:
+        return [], 10, {i: str(i) for i in range(11)}
+    svtypes = sorted(df["INFO"].astype(str).str.extract(r"(?:^|;)SVTYPE=([^;]+)")[0].dropna().unique().tolist())
+    options = [{"label": sv, "value": sv} for sv in svtypes]
+    qual = pd.to_numeric(df["QUAL"], errors="coerce").dropna()
+    if qual.empty:
+        return options, 10, {i: str(i) for i in range(11)}
+    max_threshold = min(30, max(10, float(qual.max()) / 200.0))
+    return options, max_threshold, {i: str(i) for i in range(0, int(max_threshold) + 1)}
+
+
+@app.callback(
     Output('preview-card', 'children'),
     Output('visuals-output', 'children'),
     Output('clustergram-output', 'children'),
@@ -773,9 +949,9 @@ def clear_survivor_status_on_switch(tool):
     Output('manhattan-output', 'children'),
     [
         Input('comparison-svtype-filter', 'value'),
-        Input('clustergram-chromosome-selector', 'value'),
-        Input('graph-type-dropdown', 'value'),
-        Input('svtype-filter-dropdown', 'value'),
+        Input('surv-clustergram-chromosome-selector', 'value'),
+        Input('surv-graph-type-dropdown', 'value'),
+        Input('surv-svtype-filter-dropdown', 'value'),
         Input('surv-manhattan-selector', 'value'),
         Input('surv-manhattan-slider', 'value'),
     ],
@@ -786,20 +962,16 @@ def clear_survivor_status_on_switch(tool):
 
 def update_survivor_comparison_visuals(selected_svtype, selected_chroms, circos_graph_type, circos_svtypes, manhattan_svtypes, manhattan_threshold, uploaded_paths,merged_path):
 
-    
-    
     # 🚀 Early exit block
-    if not uploaded_paths or not merged_path:
-        return html.Div("⚠️ No merged file available."), html.Div(), html.Div(), html.Div(), html.Div() 
+    if not uploaded_paths or not merged_path or not owned_file(merged_path, SURVIVOR_OUTPUT_DIR):
+        return html.Div("⚠️ No merged file available."), html.Div(), html.Div(), html.Div(), html.Div()
         
     vcf_filename = os.path.basename(merged_path)
     json_filename = f"{vcf_filename.replace('.vcf', '')}_circos.json"
     json_path = os.path.join(os.path.dirname(merged_path), json_filename)
-    if not os.path.exists(json_path):
-        old_json_path = os.path.join(SURVIVOR_OUTPUT_DIR, json_filename)
-        if os.path.exists(old_json_path):
-            json_path = old_json_path
-            
+    if not owned_file(json_path, SURVIVOR_OUTPUT_DIR):
+        return html.Div("⚠️ Plot data is unavailable."), html.Div(), html.Div(), html.Div(), html.Div()
+
     with open(json_path, "r") as f:
         circos_data = json.load(f)
 
@@ -808,10 +980,10 @@ def update_survivor_comparison_visuals(selected_svtype, selected_chroms, circos_
     df = load_vcf_dataframe(merged_path, "survivor")
 
     if df is None or df.empty:
-        return html.Div("⚠️ No data for preview.")
+        return html.Div("⚠️ No data for preview."), html.Div(), html.Div(), html.Div(), html.Div()
 
     # Ensure SVTYPE is correctly extracted from INFO
-    df['SVTYPE'] = df['INFO'].str.extract(r'SVTYPE=([^;]+)')
+    df['SVTYPE'] = df['INFO'].astype(str).str.extract(r'(?:^|;)SVTYPE=([^;]+)')
 
     # Filter by selected SVTYPE if not "ALL"
     df_filtered = df.copy()
@@ -843,7 +1015,7 @@ def update_survivor_comparison_visuals(selected_svtype, selected_chroms, circos_
     df["CHROM"] = df["CHROM"].astype(str).apply(lambda x: f"chr{x}" if not x.startswith("chr") else x)
     available_chroms = [c for c in valid_chroms if c in df["CHROM"].unique()]
 
-    selected_existing_chroms = [chrom for chrom in selected_chroms if chrom in available_chroms]
+    selected_existing_chroms = [chrom for chrom in (selected_chroms or []) if chrom in available_chroms]
     if not selected_existing_chroms:
         clustergram_html = html.Div("⚠️ No selected chromosomes found in data.")
     else:
@@ -851,11 +1023,11 @@ def update_survivor_comparison_visuals(selected_svtype, selected_chroms, circos_
 
 
     # Circos plot
-    circos_html = plot_circos(circos_graph_type, circos_svtypes, circos_data, svtype_colors_circos)
+    circos_html = plot_circos(circos_graph_type, circos_svtypes, circos_data, svtype_colors_circos, component_id="surv-circos-plot")
     if not manhattan_svtypes:
         manhattan_svtypes = df["SVTYPE"].dropna().unique().tolist()
     
-    if not manhattan_threshold:
+    if manhattan_threshold is None:
         manhattan_threshold = 6
     
     # Manhattan plot
@@ -918,33 +1090,33 @@ def handle_survivor_actions(contents, n_clicks,
 
     # Handle merge
     if triggered_id == 'merge-button':
-        
+        try:
+            max_distance = int(dist) if dist is not None else 1000
+            min_callers = int(callers) if callers is not None else 2
+            type_match = int(sv_type) if sv_type is not None else 1
+            strand_match = int(strand) if strand is not None else 1
+            allow_duplicates = int(dup) if dup is not None else 0
+            min_sv_size = int(sv_size) if sv_size is not None else 30
+            if max_distance < 0 or min_callers < 1 or min_sv_size < 0:
+                raise ValueError("Distances and sizes must be >= 0, and min callers >= 1.")
+        except (ValueError, TypeError) as ve:
+            return html.Div(f"❌ Invalid SURVIVOR parameter: {ve}", style={"color": "red"}), uploaded_paths, dash.no_update, None
+
         params = {
-#            'use_univar': 1 if ref_source == 'univar' else 0,
-            'max_distance': int(dist) if dist else 1000,
-            'min_callers': callers,
-            'type_match': int(sv_type) if sv_type else 1,
-            'strand_match': int(strand) if strand else 1,
-            'allow_duplicates': int(dup) if dup else 0,
-            'min_sv_size': int(sv_size) if sv_size else 30,
+            'max_distance': max_distance,
+            'min_callers': min_callers,
+            'type_match': type_match,
+            'strand_match': strand_match,
+            'allow_duplicates': allow_duplicates,
+            'min_sv_size': min_sv_size,
         }
 
-        vcf_files=[]
+        vcf_files = []
         if uploaded_paths:
-            vcf_files = [os.path.abspath(p) for p in uploaded_paths]
-        else:
-            vcf_files = []
-  #      if params['use_univar'] == 1:
- #           univar_path = os.path.abspath(os.path.join(UPLOAD_DIRECTORY, "univar.vcf"))
- #           if os.path.exists(univar_path):
-  #              vcf_files.append(univar_path)
-  #      elif uploaded_paths_ref:
-  #          vcf_files.append(os.path.abspath(uploaded_paths_ref[-1]))
+            for p in uploaded_paths:
+                if owned_file(p, SURVIVOR_OUTPUT_DIR):
+                    vcf_files.append(os.path.abspath(p))
 
-     #   if len(set(vcf_files)) > 3:
-      #      return html.Div("⚠️ More than 3 VCF files uploaded, last 3 VCF files are selected for analysis."), uploaded_paths, uploaded_paths_ref, dash.no_update, dash.no_update
-
-        
         # Run SURVIVOR merge
         status, merged_path = run_survivor_merge(params, vcf_files)
 
@@ -956,29 +1128,12 @@ def handle_survivor_actions(contents, n_clicks,
         if df is None or df.empty:
             return html.Div([status, html.Br(), html.Div("⚠️ Merged file loaded but no variants found. Make sure reference version is hg38")]), uploaded_paths, dash.no_update, dash.no_update
 
-        df["SVTYPE"] = df["INFO"].str.extract(r"SVTYPE=([^;]+)").fillna("UNK")
+        df["SVTYPE"] = df["INFO"].astype(str).str.extract(r"(?:^|;)SVTYPE=([^;]+)").fillna("UNK")
         unique_svtypes = sorted(df["SVTYPE"].dropna().unique())
 
         
         if active_tab == 'tab-comparison' and merged_path:
             try:
-                # Helper to convert file -> base64
-                def read_file_as_base64(file_path):
-                    with open(file_path, "rb") as f:
-                        encoded = base64.b64encode(f.read()).decode('utf-8')
-                    return "data:text/plain;base64," + encoded
-
-                inter_content_b64 = read_file_as_base64(merged_path)
-                # Read files for evaluation
-         #       if ref_source == 'univar':
-          #          univar_path = os.path.abspath(os.path.join(UPLOAD_DIRECTORY, "univar.vcf"))
-         #           if not os.path.exists(univar_path):
-         #               raise FileNotFoundError(f"Univar VCF not found at {univar_path}")
-         #           ref_content_b64 = read_file_as_base64(univar_path)
-         #       else:
-         #           ref_content_b64 = read_file_as_base64(uploaded_paths_ref[-1]) if uploaded_paths_ref else None
-                
-                caller_content_b64 = read_file_as_base64(uploaded_paths[-1]) if uploaded_paths else None
                 
          #       if not (ref_content_b64 and caller_content_b64):
          #           raise ValueError("Uploaded caller or reference file content missing.")
@@ -1035,7 +1190,7 @@ def handle_survivor_actions(contents, n_clicks,
                     available_svtypes_circos = [track["name"] for track in circos_data.get("tracks", [])]
                     svtype_colors_circos = {track["name"]: track.get("color", "#95a5a6") for track in circos_data.get("tracks", [])}
                 
-                    circos_html = plot_circos("histogram", available_svtypes_circos, circos_data, svtype_colors_circos)
+                    circos_html = plot_circos("histogram", available_svtypes_circos, circos_data, svtype_colors_circos, component_id="surv-circos-plot")
                 except Exception as e:
                     circos_html = html.Div(f"❌ Circos error: {str(e)}")
  
@@ -1093,7 +1248,7 @@ def handle_survivor_actions(contents, n_clicks,
                     html.Div([
                         html.Label("Select Chromosomes for Clustergram:"),
                         dcc.Dropdown(
-                            id="clustergram-chromosome-selector",
+                            id="surv-clustergram-chromosome-selector",
                             options=[{"label": c, "value": c} for c in available_chroms],
                             value=available_chroms,
                             multi=True,
@@ -1108,7 +1263,7 @@ def handle_survivor_actions(contents, n_clicks,
                     html.Div([
                         html.Label("Graph Type:"),
                         dcc.Dropdown(
-                            id="graph-type-dropdown",
+                            id="surv-graph-type-dropdown",
                             options=[{"label": "Histogram", "value": "histogram"}],
                             value="histogram",
                             clearable=False,
@@ -1117,7 +1272,7 @@ def handle_survivor_actions(contents, n_clicks,
                         html.Br(),
                         html.Label("Select SV Types:"),
                         dcc.Dropdown(
-                            id="svtype-filter-dropdown",
+                            id="surv-svtype-filter-dropdown",
                             options=[{"label": sv, "value": sv} for sv in unique_svtypes],
                             value=unique_svtypes,
                             multi=True,
@@ -1206,16 +1361,17 @@ def show_conversion_if_evalsvcallers(selected_tool):
 
 @app.callback(
     Output('eval-output-ref', 'children'),
+    Output('eval-custom-ref-store', 'data', allow_duplicate=True),
     Input('dynamic-upload', 'contents'),
     State('dynamic-upload', 'filename'),
     prevent_initial_call=True
 )
 def handle_reference_upload(contents, filename):
     if not contents:
-        return "⚠️ Please upload reference file."
+        return "⚠️ Please upload reference file.", dash.no_update
 
-    result_msg = save_custom_reference_file(contents, filename)
-    return html.Div(result_msg, style={'color': 'green' if '✅' in result_msg else 'red'})
+    result_msg, saved_path = save_eval_custom_reference(contents, filename)
+    return html.Div(result_msg, style={'color': 'green' if '✅' in result_msg else 'red'}), saved_path
 
 
 # ========== Upload + Convert ==========
@@ -1229,44 +1385,50 @@ def handle_reference_upload(contents, filename):
      State('eval-upload', 'last_modified'),
      State('upload-converted-data', 'filename'),
      State('upload-converted-data', 'last_modified'),
-     State('caller_tool', 'value')],
+     State('caller_tool', 'value'),
+     State('converted-file-store', 'data')],
     prevent_initial_call=True
 )
 def handle_upload_or_convert(
     eval_contents, uploaded_contents, convert_clicks,
-    eval_name, eval_date, uploaded_name, uploaded_date, caller_tool
+    eval_name, eval_date, uploaded_name, uploaded_date, caller_tool, current_store
 ):
     triggered_id = ctx.triggered_id
 
-    # Uploading already converted file
-    if 'upload-converted-data' in str(triggered_id) and uploaded_contents:
-        parse_eval_uploaded_files([uploaded_contents], [uploaded_name], [uploaded_date])
-    
-        uploaded_path = os.path.abspath(
-            os.path.join(EVAL_OUTPUT_DIR, "upload_cache", os.path.basename(uploaded_name))
-        )
-    
-        return html.Div([
-            html.Div(f"✅ Uploaded converted file: {uploaded_name}"),
-            html.Div(f"Temporary path: {uploaded_path}", style={"color": "gray", "fontSize": "12px"})
-        ]), {"filename": uploaded_path, "timestamp": None}
+    if triggered_id == "upload-converted-data" and uploaded_contents:
+        try:
+            uploaded_path = eval_save_file(uploaded_name, uploaded_contents)
+        except (OSError, TypeError, ValueError):
+            return html.Div("❌ Could not stage the converted VCF."), None
+        return html.Div(f"✅ Uploaded converted file: {os.path.basename(str(uploaded_name))}"), {
+            "filename": uploaded_path, "timestamp": None
+        }
 
+    if triggered_id == "eval-upload" and eval_contents:
+        try:
+            staged_raw = eval_save_file(eval_name, eval_contents, raw=True)
+        except (OSError, TypeError, ValueError):
+            return html.Div("❌ Could not stage the raw VCF."), None
+        return html.Div(f"✅ Uploaded raw file: {os.path.basename(str(eval_name))}"), {
+            "raw_id": os.path.basename(staged_raw)
+        }
 
-    # Uploading raw file in convert mode
-    if 'eval-upload' in str(triggered_id) and eval_contents:
-        parse_eval_uploaded_files([eval_contents], [eval_name], [eval_date])
-        return html.Div(f"✅ Uploaded raw file: {eval_name}"), html.Div()
+    if triggered_id == "convert-button":
+        raw_id = current_store.get("raw_id") if isinstance(current_store, dict) else None
+        source = None
+        if isinstance(raw_id, str) and re.fullmatch(r"[a-f0-9]{32}_[A-Za-z0-9._-]+", raw_id):
+            source = owned_file(os.path.join(session_path(EVAL_RAW_UPLOAD_DIR), raw_id), EVAL_RAW_UPLOAD_DIR)
+        if not source:
+            return html.Div("❌ Please upload a file before converting."), dash.no_update
 
-    # Clicking Convert button
-    if triggered_id == 'convert-button':
-        if eval_name:
-            filename = eval_name
-            result, converted_filename, timestamp = run_conversion(caller_tool, filename)
-            return html.Div([result]), {"filename": converted_filename, "timestamp": timestamp}
-        else:
-            return html.Div("❌ Please upload a file before converting."), html.Div()
+        result, converted_filename, timestamp = run_conversion(caller_tool, source)
+        if not converted_filename:
+            return html.Div([result]), dash.no_update
+        return html.Div([result]), {
+            "raw_id": raw_id, "filename": converted_filename, "timestamp": timestamp
+        }
 
-    return html.Div(), html.Div()
+    return html.Div(), None
     
 @app.callback(
     Output('advanced_params', 'style'),
@@ -1312,11 +1474,11 @@ def clear_eval_message_on_file_upload(filename):
     Input('tp-fp-file-store', 'data'),
     State('comparison-type', 'value')
 )
-def update_manhattan_svtypes(data, comparison_type):
+def update_eval_manhattan_svtypes(data, comparison_type):
     if comparison_type != 'evalsvcallers':
         raise dash.exceptions.PreventUpdate
 
-    if not data or not isinstance(data, str) or not os.path.exists(data):
+    if not data or not isinstance(data, str) or not owned_file(data, EVAL_OUTPUT_DIR):
         raise dash.exceptions.PreventUpdate
 
     df = load_vcf_dataframe(data, "evalsvcallers")
@@ -1337,7 +1499,7 @@ def update_eval_threshold_slider_range(data, comparison_type):
     if comparison_type != 'evalsvcallers':
         raise dash.exceptions.PreventUpdate
 
-    if not data or not isinstance(data, str) or not os.path.exists(data):
+    if not data or not isinstance(data, str) or not owned_file(data, EVAL_OUTPUT_DIR):
         raise dash.exceptions.PreventUpdate
 
     df = load_vcf_dataframe(data, "evalsvcallers")
@@ -1373,7 +1535,7 @@ def update_eval_threshold_slider_range(data, comparison_type):
 def update_eval_comparison_visuals(selected_svtype, selected_chroms, circos_graph_type,
                                    circos_svtypes, manhattan_svtypes, manhattan_threshold,
                                    tp_fp):
-    if not tp_fp or isinstance(tp_fp, dict):
+    if not tp_fp or isinstance(tp_fp, dict) or not owned_file(tp_fp, EVAL_OUTPUT_DIR):
         return html.Div("⚠️ No evaluation file loaded."), html.Div(), html.Div(), html.Div(), html.Div()
 
     # Load Circos JSON for eval
@@ -1384,8 +1546,14 @@ def update_eval_comparison_visuals(selected_svtype, selected_chroms, circos_grap
         os.path.dirname(tp_fp),
         json_filename
     )
-    with open(json_path, "r") as f:
-        circos_data = json.load(f)
+    try:
+        circos_path = owned_file(json_path, EVAL_OUTPUT_DIR)
+        if not circos_path:
+            raise FileNotFoundError(json_path)
+        with open(circos_path, "r") as f:
+            circos_data = json.load(f)
+    except (OSError, ValueError):
+        return html.Div("⚠️ Evaluation plot data is unavailable."), html.Div(), html.Div(), html.Div(), html.Div()
     svtype_colors_circos = {track["name"]: track.get("color", "#95a5a6") for track in circos_data.get("tracks", [])}
 
     # Load DataFrame
@@ -1394,7 +1562,7 @@ def update_eval_comparison_visuals(selected_svtype, selected_chroms, circos_grap
         return html.Div("⚠️ No data available."), html.Div(), html.Div(), html.Div(), html.Div()
      
     # Ensure SVTYPE is correctly extracted from INFO
-    df['SVTYPE'] = df['INFO'].str.extract(r'SVTYPE=([^;]+)')
+    df['SVTYPE'] = df['INFO'].astype(str).str.extract(r'(?:^|;)SVTYPE=([^;]+)')
  
     # Filter by SVTYPE
     df_filtered = df.copy()
@@ -1423,7 +1591,7 @@ def update_eval_comparison_visuals(selected_svtype, selected_chroms, circos_grap
     valid_chroms = [f"chr{i}" for i in range(1,23)] + ["chrX","chrY"]
     df["CHROM"] = df["CHROM"].astype(str).apply(lambda x: f"chr{x}" if not x.startswith("chr") else x)
     available_chroms = [c for c in valid_chroms if c in df["CHROM"].unique()]
-    selected_existing_chroms = [chrom for chrom in selected_chroms if chrom in available_chroms]
+    selected_existing_chroms = [chrom for chrom in (selected_chroms or []) if chrom in available_chroms]
 
     if not selected_existing_chroms:
         clustergram_html = html.Div("⚠️ No selected chromosomes found in data.")
@@ -1431,11 +1599,11 @@ def update_eval_comparison_visuals(selected_svtype, selected_chroms, circos_grap
         clustergram_html = plot_clustergram(df, selected_existing_chroms)
 
     # Circos
-    circos_html = plot_circos(circos_graph_type, circos_svtypes, circos_data, svtype_colors_circos)
+    circos_html = plot_circos(circos_graph_type, circos_svtypes, circos_data, svtype_colors_circos, component_id="eval-circos-plot")
     if not manhattan_svtypes:
         manhattan_svtypes = df["SVTYPE"].dropna().unique().tolist()
     
-    if not manhattan_threshold:
+    if manhattan_threshold is None:
         manhattan_threshold = 6
     # Manhattan
     manhattan_html = plot_manhattan(df, manhattan_svtypes, manhattan_threshold)
@@ -1476,21 +1644,19 @@ def update_eval_comparison_visuals(selected_svtype, selected_chroms, circos_grap
     State('param_i', 'value'),
     State('param_y', 'value'),
     State('param_sm', 'value'),
+    State('eval-custom-ref-store', 'data'),
     prevent_initial_call=True
 )
 def run_evalsvcallers_combined(
     n_clicks, selected_converted_file, reference_choice, caller_tool,
     st_basic, l_basic, xl_basic, rl_basic, rxl_basic, mo_basic, of_basic,
     parent1_content, parent1, parent2_content, parent2, rb_content, rb,
-    c, mr, rs, mins, eg, eb, i, y, sm
+    c, mr, rs, mins, eg, eb, i, y, sm, custom_ref_path
 ):
     try:
         if not n_clicks or not selected_converted_file:
             return html.Div(), [], [], html.Div()
 
-        # Run the evaluation pipeline
-        #selected_converted_file_path = os.path.join(EVAL_OUTPUT_DIR, selected_converted_file)
-         # unroll dict
         if isinstance(selected_converted_file, dict):
             converted_filename = selected_converted_file.get("filename")
             timestamp = selected_converted_file.get("timestamp")
@@ -1498,136 +1664,144 @@ def run_evalsvcallers_combined(
             converted_filename = selected_converted_file
             timestamp = None
 
-        if os.path.isabs(converted_filename):
-            converted_file_path = converted_filename
-        else:
-            converted_file_path = os.path.abspath(os.path.join(EVAL_OUTPUT_DIR, converted_filename))
-    
+        if not converted_filename or not isinstance(converted_filename, str):
+            return html.Div("❌ Please convert or upload a converted VCF before running evaluation.", style={"color": "red"}), None, None, html.Div()
+
+        converted_file_path = owned_file(converted_filename, EVAL_OUTPUT_DIR)
+        if not converted_file_path:
+            return html.Div("❌ Converted VCF is unavailable. Upload it again.", style={"color": "red"}), None, None, html.Div()
+
+        if reference_choice == "custom":
+            custom_ref_path = owned_file(custom_ref_path, EVAL_OUTPUT_DIR)
+            if not custom_ref_path:
+                return html.Div("❌ Custom reference is unavailable. Upload it again.", style={"color": "red"}), None, None, html.Div()
+
         status_html, tp_fp_path, metrics_path = run_evaluation(
-            converted_file_path, reference_choice, caller_tool,timestamp,
+            converted_file_path, reference_choice, caller_tool, timestamp,
             st_basic, l_basic, xl_basic, rl_basic, rxl_basic, mo_basic, of_basic,
             parent1_content, parent1, parent2_content, parent2, rb_content, rb,
-            c, mr, rs, mins, eg, eb, i, y, sm
+            c, mr, rs, mins, eg, eb, i, y, sm, custom_ref_path=custom_ref_path
         )
 
-        # Load metrics (same as your build_evalsvcallers_visuals)
+        if not metrics_path or not os.path.exists(metrics_path):
+            return html.Div([status_html]), tp_fp_path, metrics_path, html.Div()
+
+        # Load metrics
         with open(metrics_path, "r") as f:
             encoded_contents = "data:text/plain;base64," + base64.b64encode(f.read().encode()).decode()
         pivot_ref, df_long, df_block = parse_evalsvcallers_file(encoded_contents)
         metrics_html = generate_evalsvcallers_visuals(pivot_ref, df_long, df_block)
 
-        # Load the VCF dataframe
-        df = load_vcf_dataframe(tp_fp_path, "evalsvcallers")
-        unique_svtypes = sorted(df["SVTYPE"].dropna().unique())
-        valid_chroms = [f"chr{i}" for i in range(1,23)] + ["chrX","chrY"]
-        df["CHROM"] = df["CHROM"].astype(str).apply(lambda x: f"chr{x}" if not x.startswith("chr") else x)
-        available_chroms = [c for c in valid_chroms if c in df["CHROM"].unique()]
+        # Load the VCF dataframe (may be None if -of 0)
+        df = load_vcf_dataframe(tp_fp_path, "evalsvcallers") if tp_fp_path and os.path.exists(tp_fp_path) else None
+        if df is None or df.empty:
+            visuals_ui = html.Div([
+                html.H3("📊 Automatic Metrics & Visuals", style={'marginTop': '20px'}),
+                metrics_html,
+                html.Div("ℹ️ No TP/FP VCF records available for variant-level plots (e.g. -of 0 or empty output).", style={"color": "#555", "marginTop": "10px"}),
+            ])
+        else:
+            unique_svtypes = sorted(df["SVTYPE"].dropna().unique())
+            valid_chroms = [f"chr{i}" for i in range(1,23)] + ["chrX","chrY"]
+            df["CHROM"] = df["CHROM"].astype(str).apply(lambda x: f"chr{x}" if not x.startswith("chr") else x)
+            available_chroms = [c for c in valid_chroms if c in df["CHROM"].unique()]
 
-        # Generate all visuals
-        visuals_html = plot_vcf_data(df)
-        sankey_html = plot_sankey(df)
-        clustergram_html = plot_clustergram(df, available_chroms) if available_chroms else html.Div("⚠️ No chromosomes.")
-        
-        # Circos JSON
-        eval_run_output_dir = os.path.dirname(tp_fp_path)
-        json_path = os.path.join(
-            eval_run_output_dir,
-            f"{os.path.basename(tp_fp_path)}_circos.json"
-        )
-        vcf_to_circos_json(tp_fp_path, json_path, "evalsvcallers")
-        with open(json_path, "r") as f:
-            circos_data = json.load(f)
-        svtype_colors = {track["name"]: track.get("color", "#95a5a6") for track in circos_data.get("tracks", [])}
-        circos_html = plot_circos("histogram", unique_svtypes, circos_data, svtype_colors)
+            visuals_html = plot_vcf_data(df)
+            sankey_html = plot_sankey(df)
+            clustergram_html = plot_clustergram(df, available_chroms) if available_chroms else html.Div("⚠️ No chromosomes.")
 
-        try:
-            all_svtypes = df["SVTYPE"].dropna().unique().tolist()
-            manhattan_html = plot_manhattan(df, all_svtypes, 6)
-        except Exception as e:
-            manhattan_html = html.Div(f"❌ Manhattan error: {str(e)}")        # Manhattan
+            eval_run_output_dir = os.path.dirname(tp_fp_path)
+            json_path = os.path.join(
+                eval_run_output_dir,
+                f"{os.path.basename(tp_fp_path)}_circos.json"
+            )
+            vcf_to_circos_json(tp_fp_path, json_path, "evalsvcallers")
+            with open(json_path, "r") as f:
+                circos_data = json.load(f)
+            svtype_colors_eval = {track["name"]: track.get("color", "#95a5a6") for track in circos_data.get("tracks", [])}
+            circos_html = plot_circos("histogram", unique_svtypes, circos_data, svtype_colors_eval, component_id="eval-circos-plot")
 
-        # Build final UI block, exactly like your working visual callback
-        visuals_ui = html.Div([
-            html.H3("📊 Automatic Metrics & Visuals", style={'marginTop': '20px'}),
-            metrics_html,
-            html.Br(),
+            try:
+                all_svtypes = df["SVTYPE"].dropna().unique().tolist()
+                manhattan_html = plot_manhattan(df, all_svtypes, 6)
+            except Exception as e:
+                manhattan_html = html.Div(f"❌ Manhattan error: {str(e)}")
 
-            # Basic visuals
-            html.Label("Filter by Variant Type:"),
-            dcc.Dropdown(
-                id="eval-svtype-filter",
-                options=[{"label": "ALL", "value": "ALL"}] + [{"label": sv, "value": sv} for sv in unique_svtypes],
-                value="ALL",
-                clearable=False,
-                style={"width": "300px"}
-            ),
-            html.Div([
-                dbc.Card([
-                    dbc.CardHeader(html.H4(f"VCF File Preview (ALL)")),
-                    dbc.CardBody([
-                        dash_table.DataTable(
-                                 data=df.head(5).to_dict('records'),
-                                 columns=[{"name": col, "id": col} for col in df.columns],
-                                 style_table={'overflowX': 'auto'},
-                                 style_cell={'textAlign': 'left', 'whiteSpace': 'normal', 'height': 'auto'},
-                                  style_header={'fontWeight': 'bold', 'backgroundColor': 'lightgrey', 'border': '1px solid black'},
-                                 style_data={'border': '1px solid black'}
+            visuals_ui = html.Div([
+                html.H3("📊 Automatic Metrics & Visuals", style={'marginTop': '20px'}),
+                metrics_html,
+                html.Br(),
+
+                html.Label("Filter by Variant Type:"),
+                dcc.Dropdown(
+                    id="eval-svtype-filter",
+                    options=[{"label": "ALL", "value": "ALL"}] + [{"label": sv, "value": sv} for sv in unique_svtypes],
+                    value="ALL",
+                    clearable=False,
+                    style={"width": "300px"}
+                ),
+                html.Div([
+                    dbc.Card([
+                        dbc.CardHeader(html.H4(f"VCF File Preview (ALL)")),
+                        dbc.CardBody([
+                            dash_table.DataTable(
+                                data=df.head(5).to_dict('records'),
+                                columns=[{"name": col, "id": col} for col in df.columns],
+                                style_table={'overflowX': 'auto'},
+                                style_cell={'textAlign': 'left', 'whiteSpace': 'normal', 'height': 'auto'},
+                                style_header={'fontWeight': 'bold', 'backgroundColor': 'lightgrey', 'border': '1px solid black'},
+                                style_data={'border': '1px solid black'}
                             )
                         ])
                     ], className="mt-4")
-                 ], id="eval-preview-card"),
+                ], id="eval-preview-card"),
 
-            # Basic visualizations block
-            html.H4("Basic Visualizations"),
-            html.Div(visuals_html, id="eval-visuals-output"),
-            html.Br(),
-            sankey_html,
-            html.Br(),
-            # Clustergram
-            html.H4("Clustergram Visualization"),
-            html.Div([
-                html.Label("Select Chromosomes:"),
-                dcc.Dropdown(
-                    id="eval-clustergram-selector",
-                    options=[{"label": c, "value": c} for c in available_chroms],
-                    value=available_chroms,
-                    multi=True,
-                    style={"width": "600px"}
-                )
-            ]),
-            html.Div(clustergram_html, id="eval-clustergram-output"),
-            html.Br(),
-
-            # Circos
-            html.H4("Circos Visualization"),
-            html.Div([
-                html.Label("Graph Type:"),
-                dcc.Dropdown(
-                    id="eval-graph-type-dropdown",
-                    options=[{"label": "Histogram", "value": "histogram"}],
-                    value="histogram",
-                    clearable=False,
-                    style={"width": "200px"}
-                ),
+                html.H4("Basic Visualizations"),
+                html.Div(visuals_html, id="eval-visuals-output"),
                 html.Br(),
-                html.Label("Select SV Types:"),
-                dcc.Dropdown(
-                    id="eval-svtype-dropdown",
-                    options=[{"label": sv, "value": sv} for sv in unique_svtypes],
-                    value=unique_svtypes,
-                    multi=True,
-                    style={"width": "400px"}
-                )
-            ], style={"marginBottom": "20px"}),
-            html.Div(circos_html, id="eval-circos-output"),
-            html.Br(),
+                sankey_html,
+                html.Br(),
+                html.H4("Clustergram Visualization"),
+                html.Div([
+                    html.Label("Select Chromosomes:"),
+                    dcc.Dropdown(
+                        id="eval-clustergram-selector",
+                        options=[{"label": c, "value": c} for c in available_chroms],
+                        value=available_chroms,
+                        multi=True,
+                        style={"width": "600px"}
+                    )
+                ]),
+                html.Div(clustergram_html, id="eval-clustergram-output"),
+                html.Br(),
 
-            # Manhattan
-            html.H4("Manhattan Visualization"),
-            get_manhattan_controls("eval-manhattan-slider", "eval-manhattan-selector", prefix="eval-"),
-            html.Div(manhattan_html, id="eval-manhattan-output")
+                html.H4("Circos Visualization"),
+                html.Div([
+                    html.Label("Graph Type:"),
+                    dcc.Dropdown(
+                        id="eval-graph-type-dropdown",
+                        options=[{"label": "Histogram", "value": "histogram"}],
+                        value="histogram",
+                        clearable=False,
+                        style={"width": "200px"}
+                    ),
+                    html.Br(),
+                    html.Label("Select SV Types:"),
+                    dcc.Dropdown(
+                        id="eval-svtype-dropdown",
+                        options=[{"label": sv, "value": sv} for sv in unique_svtypes],
+                        value=unique_svtypes,
+                        multi=True,
+                        style={"width": "400px"}
+                    )
+                ], style={"marginBottom": "20px"}),
+                html.Div(circos_html, id="eval-circos-output"),
+                html.Br(),
 
-        ])
+                html.H4("Manhattan Visualization"),
+                get_manhattan_controls("eval-manhattan-slider", "eval-manhattan-selector", prefix="eval-"),
+                html.Div(manhattan_html, id="eval-manhattan-output")
+            ])
         try:
             eval_run_dir = Path(metrics_path).resolve().parents[1]
         
@@ -1694,13 +1868,6 @@ def toggle_reference_upload(reference_choice):
    # return ""
 
 
-@app.callback(
-    Output('converted-upload-section', 'style'),
-    Input('use_conversion_toggle', 'value')
-)
-def toggle_converted_upload_section(selected):
-    return {'display': 'none'}
-
 ################### TRUVARI FUNCTIONS ########################
 from dash import Output, Input
 @app.callback(
@@ -1745,52 +1912,21 @@ def show_comp_upload_status(filename, contents):
 
 @app.callback(
     Output("tru-ref-upload-info", "children"),
-    Output("tru-ref-selector", "options"),
-    Output("tru-ref-selector", "value"),
     Input("tru-ref-upload", "filename"),
     Input("tru-ref-upload", "contents"),
     prevent_initial_call=True
 )
 def handle_tru_reference_upload(filename, contents):
+    return _reference_upload_status(filename, contents)
+
+
+def _reference_upload_status(filename, contents):
     if not filename or not contents:
-        return html.Div(
-            "No custom reference FASTA uploaded.",
-            style={"color": "gray"}
-        ), get_reference_options(), dash.no_update
-
+        return html.Div("No custom reference FASTA uploaded.", style={"color": "gray"})
     if not filename.lower().endswith((".fa", ".fasta", ".fna")):
-        return html.Div(
-            "❌ Invalid reference file. Please upload a .fa, .fasta, or .fna file.",
-            style={"color": "red"}
-        ), get_reference_options(), dash.no_update
+        return html.Div("❌ Please upload a .fa, .fasta, or .fna file.", style={"color": "red"})
+    return html.Div(f"✅ Reference FASTA uploaded successfully: {filename}", style={"color": "green"})
 
-    try:
-        saved_path = save_uploaded_reference_file(filename, contents)
-
-        return html.Div([
-            html.Div(
-                f"✅ Reference FASTA uploaded successfully: {filename}",
-                style={"color": "green", "fontWeight": "bold"}
-            ),
-            html.Div(
-                "The uploaded reference was saved into the reference_files folder and automatically selected for this Truvari run.",
-                style={"color": "gray", "fontSize": "12px"}
-            ),
-            html.Div(
-                f"Saved path: {saved_path}",
-                style={"color": "gray", "fontSize": "12px"}
-            ),
-            html.Div(
-                "If the FASTA index (.fai) is not available, SV-EViz will attempt to create it during execution.",
-                style={"color": "orange", "fontSize": "12px"}
-            )
-        ]), get_reference_options(), saved_path
-
-    except Exception as e:
-        return html.Div(
-            f"❌ Reference FASTA upload failed: {e}",
-            style={"color": "red"}
-        ), get_reference_options(), dash.no_update
 
 @app.callback(
     Output("tru-ref-selected-info", "children"),
@@ -1802,6 +1938,11 @@ def show_selected_reference_info(reference_value):
             "⚠️ No reference genome selected.",
             style={"color": "gray"}
         )
+
+    try:
+        reference_value = _operator_reference(reference_value)
+    except ValueError as error:
+        return html.Div(f"❌ {error}", style={"color": "red"})
 
     fai_path = reference_value + ".fai"
 
@@ -1875,20 +2016,80 @@ def _ensure_plain_vcf_for_circos(vcf_path: str) -> str:
             shutil.copyfileobj(fin, fout)
 
     return plain_path
+def _load_and_tag_truvari_for_manhattan(vcf_path, tag):
+    if not vcf_path or not os.path.exists(vcf_path):
+        return None
+    df = load_vcf_dataframe(vcf_path, "caller")
+    if df is None or df.empty:
+        return None
+    df = df.copy()
+    df["CHROM"] = df["CHROM"].astype(str).str.strip().str.replace("^chr", "", regex=True)
+    df["SVTYPE"] = df["INFO"].astype(str).str.extract(r'(?:^|;)SVTYPE=([^;]+)', expand=False)
+    df["QUAL"] = pd.to_numeric(df.get("QUAL"), errors="coerce")
+    df["__SOURCE__"] = tag
+    return df.dropna(subset=["SVTYPE"])
+
+
+@app.callback(
+    Output("tru-manhattan-selector", "options"),
+    Output("tru-manhattan-slider", "max"),
+    Output("tru-manhattan-slider", "marks"),
+    Input("truvari-paths-store", "data"),
+    State("comparison-type", "value"),
+)
+def update_tru_manhattan_controls(tru_paths, comparison_type):
+    if comparison_type != "truvari" or not tru_paths or not isinstance(tru_paths, dict):
+        raise dash.exceptions.PreventUpdate
+
+    dfs = []
+    for key, tag in (("tp_base", "TP-BASE"), ("tp_comp", "TP-COMP")):
+        p = tru_paths.get(key)
+        if p and owned_file(p, TRUVARI_OUTPUT_DIR):
+            d = _load_and_tag_truvari_for_manhattan(p, tag)
+            if d is not None and not d.empty:
+                dfs.append(d)
+    if not dfs:
+        return [], 10, {i: str(i) for i in range(11)}
+
+    combined = pd.concat(dfs, ignore_index=True)
+    svtypes = sorted(combined["SVTYPE"].dropna().unique().tolist())
+    options = [{"label": sv, "value": sv} for sv in svtypes]
+    qual = pd.to_numeric(combined["QUAL"], errors="coerce").dropna()
+    if qual.empty:
+        return options, 10, {i: str(i) for i in range(11)}
+    max_threshold = min(30, max(10, float(qual.max()) / 200.0))
+    return options, max_threshold, {i: str(i) for i in range(0, int(max_threshold) + 1)}
+
+
 @app.callback(
     Output("tru-manhattan-output", "children"),
     Input("tru-manhattan-slider", "value"),
     Input("tru-manhattan-selector", "value"),
-    State("truvari-output-list", "children"),
+    State("truvari-paths-store", "data"),
     prevent_initial_call=True
 )
-def update_truvari_manhattan(threshold, selected_svtypes, _dummy):
-    raise dash.exceptions.PreventUpdate  
+def update_truvari_manhattan(threshold, selected_svtypes, tru_paths):
+    if not tru_paths or not isinstance(tru_paths, dict):
+        raise dash.exceptions.PreventUpdate
+    tp_base = tru_paths.get("tp_base")
+    tp_comp = tru_paths.get("tp_comp")
+    if not (owned_file(tp_base, TRUVARI_OUTPUT_DIR) and owned_file(tp_comp, TRUVARI_OUTPUT_DIR)):
+        raise dash.exceptions.PreventUpdate
+    if selected_svtypes is not None and len(selected_svtypes) == 0:
+        return html.Div("⚠️ Manhattan: no SVTYPE selected.")
+    return plot_manhattan_truvari(
+        [(tp_base, "TP-BASE"), (tp_comp, "TP-COMP")],
+        selected_svtypes=selected_svtypes if selected_svtypes else None,
+        threshold=threshold if threshold is not None else 6,
+    )
+
+
 @app.callback(
     [Output("tru-status", "children"),
      Output("truvari-output-list", "children"),
      Output("truvari-metrics-preview", "children"),
-     Output("truvari-visual-output", "children")
+     Output("truvari-visual-output", "children"),
+     Output("truvari-paths-store", "data", allow_duplicate=True),
     ],  
     Input("tru-run-btn", "n_clicks"),
     State("base_choice", "value"),  # <-- yeni eklendi
@@ -1926,26 +2127,21 @@ def run_truvari_bench(n_clicks, base_choice,
                       refdist, pctsim, pctsize, pctovl, sizemin, sizefilt, sizemax,
                       typeignore, uselev, gtcomp, passonly, multimatch):
     if not n_clicks:
-        return dash.no_update, dash.no_update, dash.no_update, dash.no_update
+        return dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update
 
     # --- Validate inputs
-    # --- Handle base_vcf based on base_choice
     if base_choice == "univar":
-        base_vcf_path = os.path.join(UPLOAD_DIRECTORY, "univar.vcf")
+        base_vcf_path = univar_path()
         if not os.path.exists(base_vcf_path):
-            return html.Div("❌ Univar SV catalog (univar.vcf) not found."), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update
+            return html.Div("❌ Univar SV catalog (univar.vcf) not found."), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
     elif base_choice == "custom":
         if not base_contents or not base_fname:
-            return html.Div("❌ Please upload the BASE VCF."), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update
-        try:
-            base_vcf_path = save_uploaded_file(base_fname, base_contents)
-        except Exception as e:
-            return html.Div(f"❌ BASE file save error: {e}"), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update
+            return html.Div("❌ Please upload the BASE VCF."), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
     else:
-        return html.Div("❌ Invalid base choice."), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update
+        return html.Div("❌ Invalid base choice."), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
         
     if not comp_contents or not comp_fname:
-        return html.Div("❌ Please upload the COMPARISON VCF."), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update
+        return html.Div("❌ Please upload the COMPARISON VCF."), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
 
         # --- Resolve reference genome input
     reference_fa = None
@@ -1954,43 +2150,42 @@ def run_truvari_bench(n_clicks, base_choice,
         if not reference_value:
             return html.Div(
                 "❌ Please select a reference FASTA file from the reference folder dropdown."
-            ), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update
-    
-        reference_fa = os.path.abspath(reference_value)
+            ), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
+        try:
+            reference_fa = _operator_reference(reference_value)
+        except ValueError as ve:
+            return html.Div(f"❌ {ve}", style={"color": "red"}), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
     
     elif ref_mode == "upload":
         if not ref_fname or not ref_contents:
             return html.Div(
                 "❌ Please upload a custom reference FASTA file."
-            ), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update
+            ), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
     
         try:
             reference_fa = save_uploaded_reference_file(ref_fname, ref_contents)
         except Exception as e:
             return html.Div(
                 f"❌ Reference FASTA upload error: {e}"
-            ), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update
+            ), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
     
     else:
         return html.Div(
             "❌ Invalid reference input mode."
-        ), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update
+        ), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
     
     if not os.path.exists(reference_fa):
         return html.Div(
-            f"❌ Reference FASTA file not found: {reference_fa}"
-        ), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update
+            f"❌ Reference FASTA file not found: {os.path.basename(reference_fa)}"
+        ), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
     
     # --- Save uploaded VCFs
     try:
         if base_choice == "custom":
             base_vcf_path = save_uploaded_file(base_fname, base_contents)
-        # If base_choice == "univar", base_vcf_path was already set above.
-    
         comp_vcf_path = save_uploaded_file(comp_fname, comp_contents)
-    
     except Exception as e:
-        return html.Div(f"❌ File save error: {e}"), html.Ul([html.Li()]), dash.no_update, dash.no_update
+        return html.Div(f"❌ File save error: {e}"), html.Ul([html.Li()]), dash.no_update, dash.no_update, None
 
     # --- Optional confident-region BED file for Truvari --includebed
     bed_path = None
@@ -1999,39 +2194,46 @@ def run_truvari_bench(n_clicks, base_choice,
         if not bed_contents or not bed_fname:
             return html.Div(
                 "❌ BED restriction was selected, but no BED file was uploaded."
-            ), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update
+            ), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
     
         if not bed_fname.lower().endswith((".bed", ".bed.gz")):
             return html.Div(
                 "❌ Invalid BED file. Please upload a .bed or .bed.gz file."
-            ), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update
+            ), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
     
         try:
             bed_path = save_uploaded_file(bed_fname, bed_contents)
         except Exception as e:
             return html.Div(
                 f"❌ BED file save error: {e}"
-            ), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update
+            ), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
     
     # --- Build Truvari params
-    def _maybe(v):  # pass only if user provided
+    def _maybe(v):
         return v if v not in (None, "") else None
 
-    params = {}
-    # flags
-    if bool(typeignore): params["--typeignore"] = True
-    if bool(uselev):     params["--use-lev"]    = True
-    if bool(gtcomp):     params["--gtcomp"]     = True
-    if bool(passonly):   params["--passonly"]   = True
-    if bool(multimatch): params["--multimatch"] = True
-    # keyed values
-    if _maybe(refdist)  is not None: params["--refdist"]  = refdist
-    if _maybe(pctsim)   is not None: params["--pctsim"]   = pctsim
-    if _maybe(pctsize)  is not None: params["--pctsize"]  = pctsize
-    if _maybe(pctovl)   is not None: params["--pctovl"]   = pctovl
-    if _maybe(sizemin)  is not None: params["--sizemin"]  = sizemin
-    if _maybe(sizefilt) is not None: params["--sizefilt"] = sizefilt
-    if _maybe(sizemax)  is not None: params["--sizemax"]  = sizemax
+    try:
+        params = {}
+        if bool(typeignore): params["--typeignore"] = True
+        if bool(uselev):     params["--use-lev"]    = True
+        if bool(gtcomp):     params["--gtcomp"]     = True
+        if bool(passonly):   params["--passonly"]   = True
+        if bool(multimatch): params["--multimatch"] = True
+        for k, v in (("--refdist", refdist), ("--sizemin", sizemin), ("--sizefilt", sizefilt), ("--sizemax", sizemax)):
+            if _maybe(v) is not None:
+                val = int(v)
+                if val < 0:
+                    raise ValueError(f"{k} must be >= 0.")
+                params[k] = val
+        for k, v in (("--pctsim", pctsim), ("--pctsize", pctsize), ("--pctovl", pctovl)):
+            if _maybe(v) is not None:
+                val = float(v)
+                if not math.isfinite(val) or not (0.0 <= val <= 1.0):
+                    raise ValueError(f"{k} must be between 0 and 1.")
+                params[k] = val
+    except (ValueError, TypeError) as ve:
+        return html.Div(f"❌ Invalid Truvari parameter: {ve}", style={"color": "red"}), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
+
     if bed_path:
         params["--includebed"] = bed_path
     # --- Run pipeline
@@ -2044,7 +2246,7 @@ def run_truvari_bench(n_clicks, base_choice,
     )
     # Pipeline başarısızsa
     if not isinstance(tru_paths, dict):
-        return status_div, html.Ul([]), dash.no_update, dash.no_update
+        return status_div, html.Ul([]), dash.no_update, dash.no_update, None
 
     # --- summary.json'u oku ve metrik görsellerini oluştur
     metrics_preview = dash.no_update
@@ -2322,29 +2524,35 @@ def run_truvari_bench(n_clicks, base_choice,
             # Çok nadir bir durumda MultiIndex düşerse
             nice_cols = pivot.columns.astype(str).tolist()
         
-        clustergram_fig = Clustergram(
-            data=pivot.values,
-            row_labels=pivot.index.tolist(),     # chr1..chrY
-            column_labels=nice_cols,             # "TP-BASE:DEL", "TP-COMP:DEL", ...
-            color_map="RdBu",
-            height=800,
-            width=1000,
-            display_ratio=[0.85, 0.15],
-            # hidden_labels=[],
-            color_threshold={"row": 0.5, "col": 0.5}
-        )
-        
-        # --- Tüm x/y eksenlerinde tick label'ları aç ---
-        layout_dict = clustergram_fig.layout.to_plotly_json()
-        axis_updates = {}
-        for key in layout_dict.keys():
-            if str(key).startswith("xaxis") or str(key).startswith("yaxis"):
-                axis_updates[key] = dict(showticklabels=True)
-        
-        clustergram_fig.update_layout(
-            **axis_updates,
-            margin=dict(l=110, r=60, t=50, b=110)  # etiketlere alan
-        )
+        if pivot.shape[0] >= 2 and pivot.shape[1] >= 2:
+            clustergram_fig = Clustergram(
+                data=pivot.values,
+                row_labels=pivot.index.tolist(),     # chr1..chrY
+                column_labels=nice_cols,             # "TP-BASE:DEL", "TP-COMP:DEL", ...
+                color_map="RdBu",
+                height=800,
+                width=1000,
+                display_ratio=[0.85, 0.15],
+                # hidden_labels=[],
+                color_threshold={"row": 0.5, "col": 0.5}
+            )
+
+            # --- Tüm x/y eksenlerinde tick label'ları aç ---
+            layout_dict = clustergram_fig.layout.to_plotly_json()
+            axis_updates = {}
+            for key in layout_dict.keys():
+                if str(key).startswith("xaxis") or str(key).startswith("yaxis"):
+                    axis_updates[key] = dict(showticklabels=True)
+
+            clustergram_fig.update_layout(
+                **axis_updates,
+                margin=dict(l=110, r=60, t=50, b=110)  # etiketlere alan
+            )
+            clustergram_block = dcc.Graph(figure=clustergram_fig)
+        else:
+            clustergram_block = html.Div(
+                "⚠️ Clustergram skipped: requires at least 2 chromosomes and 2 (Source:SVTYPE) columns."
+            )
         
     # ------------------ CIRCOS (TP-BASE & TP-COMP) ENTEGRASYONU --------------------
         # TP-BASE / TP-COMP VCF yollarını 'pairs'ten çek
@@ -2633,7 +2841,7 @@ def run_truvari_bench(n_clicks, base_choice,
         return html.Div([
             html.H4(f"{title} — Advanced Graphs", style={'marginTop': '15px'}),
             dcc.Graph(figure=sankey_fig),
-            dcc.Graph(figure=clustergram_fig),
+            clustergram_block,
             circos_div,  # Circos block
             html.H4("Manhattan Visualization"),
             get_manhattan_controls("tru-manhattan-slider", "tru-manhattan-selector", prefix="tru-"),
@@ -2698,9 +2906,328 @@ def run_truvari_bench(n_clicks, base_choice,
             )
         ])
     # Dosya listesi istenmiyor -> boş
-    return status_div, html.Ul([]), metrics_preview, visuals_block
+    return status_div, html.Ul([]), metrics_preview, visuals_block, tru_paths
 
 ################### TRUVARI FUNCTIONS END ########################
+
+################### SVBENCHMARK FUNCTIONS ########################
+@app.callback(
+    Output("svb-bed-upload-container", "style"),
+    Input("svb-bed-mode", "value")
+)
+def toggle_svb_bed_upload(bed_mode):
+    if bed_mode == "use_bed":
+        return {'display': 'block', 'width': '100%'}
+    return {'display': 'none'}
+
+
+@app.callback(
+    Output("svb-ref-dropdown-container", "style"),
+    Output("svb-ref-upload-container", "style"),
+    Input("svb-ref-input-mode", "value")
+)
+def toggle_svb_reference_input_mode(mode):
+    if mode == "upload":
+        return {'display': 'none'}, {'display': 'block'}
+    return {'display': 'block'}, {'display': 'none'}
+
+
+@app.callback(
+    Output("svb-truth-upload-container", "style"),
+    Input("svb_truth_choice", "value")
+)
+def toggle_svb_truth_upload(choice):
+    if choice == "univar":
+        return {'display': 'none'}
+    return {'width': '100%'}
+
+
+@app.callback(
+    Output("svb-truth-upload-info", "children"),
+    Input("svb-truth-upload", "filename"),
+    Input("svb-truth-upload", "contents"),
+    prevent_initial_call=True
+)
+def show_svb_truth_upload_status(filename, contents):
+    if filename and contents:
+        return html.Div(f"✅ TRUTH file uploaded: {filename}", style={"color": "green"})
+    return html.Div("⚠️ Waiting for TRUTH file upload...", style={"color": "gray"})
+
+
+@app.callback(
+    Output("svb-test-upload-info", "children"),
+    Input("svb-test-upload", "filename"),
+    Input("svb-test-upload", "contents"),
+    prevent_initial_call=True
+)
+def show_svb_test_upload_status(filename, contents):
+    if filename and contents:
+        return html.Div(f"✅ TEST file uploaded: {filename}", style={"color": "green"})
+    return html.Div("⚠️ Waiting for TEST file upload...", style={"color": "gray"})
+
+
+@app.callback(
+    Output("svb-bed-upload-info", "children"),
+    Input("svb-bed-upload", "filename"),
+    Input("svb-bed-upload", "contents"),
+    prevent_initial_call=True
+)
+def show_svb_bed_upload_status(filename, contents):
+    if filename and contents:
+        if not filename.lower().endswith((".bed", ".bed.gz")):
+            return html.Div(
+                "⚠️ Please upload a .bed or .bed.gz file for confident-region restriction.",
+                style={"color": "orange"}
+            )
+        return html.Div(f"✅ BED file uploaded: {filename}", style={"color": "green"})
+    return html.Div("Optional: upload a confident-region BED file.", style={"color": "gray"})
+
+
+@app.callback(
+    Output("svb-ref-upload-info", "children"),
+    Input("svb-ref-upload", "filename"),
+    Input("svb-ref-upload", "contents"),
+    prevent_initial_call=True
+)
+def handle_svb_reference_upload(filename, contents):
+    return _reference_upload_status(filename, contents)
+
+
+@app.callback(
+    Output("svb-ref-selected-info", "children"),
+    Input("svb-ref-selector", "value")
+)
+def show_svb_selected_reference_info(reference_value):
+    if not reference_value:
+        return html.Div("⚠️ No reference genome selected.", style={"color": "gray"})
+    try:
+        reference_value = _operator_reference(reference_value)
+    except ValueError as error:
+        return html.Div(f"❌ {error}", style={"color": "red"})
+    fai_path = reference_value + ".fai"
+    if os.path.exists(fai_path):
+        return html.Div([
+            html.Div(f"✅ Selected reference: {os.path.basename(reference_value)}", style={"color": "green"}),
+            html.Div("✅ FASTA index (.fai) found.", style={"color": "green", "fontSize": "12px"})
+        ])
+    return html.Div([
+        html.Div(f"✅ Selected reference: {os.path.basename(reference_value)}", style={"color": "green"}),
+        html.Div(
+            "⚠️ FASTA index (.fai) not found. SV-EViz will attempt to generate it using samtools faidx during SVbenchmark execution.",
+            style={"color": "orange", "fontSize": "12px"}
+        )
+    ])
+
+
+@app.callback(
+    Output("svb-manhattan-selector", "options"),
+    Output("svb-manhattan-slider", "max"),
+    Output("svb-manhattan-slider", "marks"),
+    Input("svbenchmark-paths-store", "data"),
+    State("comparison-type", "value"),
+    prevent_initial_call=True
+)
+def update_svb_manhattan_controls(svb_paths, comparison_type):
+    if comparison_type != "svbenchmark" or not svb_paths or not isinstance(svb_paths, dict):
+        raise dash.exceptions.PreventUpdate
+
+    dfs = []
+    for key, tag in (("dtp", "DTP"), ("ptp", "PTP")):
+        p = svb_paths.get(key)
+        if p and owned_file(p, SVBENCHMARK_OUTPUT_DIR):
+            d = _load_and_tag_svbenchmark(p, tag)
+            if d is not None and not d.empty:
+                dfs.append(d)
+    if not dfs:
+        return [], 10, {i: str(i) for i in range(11)}
+
+    combined = pd.concat(dfs, ignore_index=True)
+    svtypes = sorted(combined["SVTYPE"].dropna().unique().tolist())
+    options = [{"label": sv, "value": sv} for sv in svtypes]
+
+    qual = pd.to_numeric(combined["QUAL"], errors="coerce").dropna()
+    if qual.empty:
+        return options, 10, {i: str(i) for i in range(11)}
+
+    max_threshold = min(30, max(10, float(qual.max()) / 200.0))
+    return options, max_threshold, {i: str(i) for i in range(0, int(max_threshold) + 1)}
+
+
+@app.callback(
+    Output("svb-manhattan-output", "children"),
+    Input("svb-manhattan-slider", "value"),
+    Input("svb-manhattan-selector", "value"),
+    State("svbenchmark-paths-store", "data"),
+    prevent_initial_call=True
+)
+def update_svbenchmark_manhattan(threshold, selected_svtypes, svb_paths):
+    if not svb_paths or not isinstance(svb_paths, dict):
+        raise dash.exceptions.PreventUpdate
+    dtp_p = svb_paths.get("dtp")
+    ptp_p = svb_paths.get("ptp")
+    if not (owned_file(dtp_p, SVBENCHMARK_OUTPUT_DIR) and owned_file(ptp_p, SVBENCHMARK_OUTPUT_DIR)):
+        raise dash.exceptions.PreventUpdate
+    pairs = [(dtp_p, "DTP"), (ptp_p, "PTP")]
+    return plot_manhattan_svbenchmark(
+        pairs,
+        selected_svtypes=selected_svtypes,
+        threshold=threshold if threshold is not None else 6,
+    )
+
+
+@app.callback(
+    [
+        Output("svb-status", "children", allow_duplicate=True),
+        Output("svbenchmark-output-list", "children", allow_duplicate=True),
+        Output("svbenchmark-metrics-preview", "children", allow_duplicate=True),
+        Output("svbenchmark-visual-output", "children", allow_duplicate=True),
+        Output("svbenchmark-paths-store", "data", allow_duplicate=True),
+    ],
+    Input("svb-run-btn", "n_clicks"),
+    State("svb_truth_choice", "value"),
+    State("svb-truth-upload", "filename"),
+    State("svb-truth-upload", "contents"),
+    State("svb-test-upload", "filename"),
+    State("svb-test-upload", "contents"),
+    State("svb-ref-input-mode", "value"),
+    State("svb-ref-selector", "value"),
+    State("svb-ref-upload", "filename"),
+    State("svb-ref-upload", "contents"),
+    State("svb-bed-mode", "value"),
+    State("svb-bed-upload", "filename"),
+    State("svb-bed-upload", "contents"),
+    State("svb-param-maxdist", "value"),
+    State("svb-param-normshift", "value"),
+    State("svb-param-normsizediff", "value"),
+    State("svb-param-normdist", "value"),
+    State("svb-param-minsize", "value"),
+    State("svb-param-testfilter", "value"),
+    State("svb-param-truthfilter", "value"),
+    prevent_initial_call=True
+)
+def run_svbenchmark_bench(
+    n_clicks,
+    truth_choice,
+    truth_fname,
+    truth_contents,
+    test_fname,
+    test_contents,
+    ref_mode,
+    reference_value,
+    ref_fname,
+    ref_contents,
+    bed_mode,
+    bed_fname,
+    bed_contents,
+    maxdist,
+    normshift,
+    normsizediff,
+    normdist,
+    minsize,
+    testfilter,
+    truthfilter,
+):
+    if not n_clicks:
+        return dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update
+
+    if truth_choice == "univar":
+        truth_vcf_path = univar_path()
+        if not os.path.exists(truth_vcf_path):
+            return html.Div("❌ Univar SV catalog (univar.vcf) not found."), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
+    elif truth_choice == "custom":
+        if not truth_contents or not truth_fname:
+            return html.Div("❌ Please upload the TRUTH VCF."), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
+        try:
+            truth_vcf_path = save_svb_uploaded_file(truth_fname, truth_contents)
+        except Exception as e:
+            return html.Div(f"❌ TRUTH file save error: {e}"), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
+    else:
+        return html.Div("❌ Invalid truth choice."), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
+
+    if not test_contents or not test_fname:
+        return html.Div("❌ Please upload the TEST VCF."), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
+
+    if ref_mode == "folder":
+        if not reference_value:
+            return html.Div("❌ Please select a reference FASTA file from the reference folder dropdown."), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
+        try:
+            reference_fa = _operator_reference(reference_value)
+        except ValueError as ve:
+            return html.Div(f"❌ {ve}", style={"color": "red"}), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
+    elif ref_mode == "upload":
+        if not ref_fname or not ref_contents:
+            return html.Div("❌ Please upload a custom reference FASTA file."), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
+        try:
+            reference_fa = save_uploaded_reference_file(ref_fname, ref_contents)
+        except Exception as e:
+            return html.Div(f"❌ Reference FASTA upload error: {e}"), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
+    else:
+        return html.Div("❌ Invalid reference input mode."), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
+
+    if not os.path.exists(reference_fa):
+        return html.Div(f"❌ Reference FASTA file not found: {os.path.basename(reference_fa)}"), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
+
+    try:
+        test_vcf_path = save_svb_uploaded_file(test_fname, test_contents)
+    except Exception as e:
+        return html.Div(f"❌ File save error: {e}"), html.Ul([]), dash.no_update, dash.no_update, None
+
+    bed_path = None
+    if bed_mode == "use_bed":
+        if not bed_contents or not bed_fname:
+            return html.Div("❌ BED restriction was selected, but no BED file was uploaded."), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
+        if not bed_fname.lower().endswith((".bed", ".bed.gz")):
+            return html.Div("❌ Invalid BED file. Please upload a .bed or .bed.gz file."), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
+        try:
+            bed_path = save_svb_uploaded_file(bed_fname, bed_contents)
+        except Exception as e:
+            return html.Div(f"❌ BED file save error: {e}"), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
+
+    def _maybe(v):
+        return v if v not in (None, "") else None
+
+    try:
+        params = {}
+        for k, v in (("--maxdist", maxdist), ("--minsize", minsize)):
+            if _maybe(v) is not None:
+                fval = float(v)
+                if not math.isfinite(fval) or not fval.is_integer() or int(fval) < 0:
+                    raise ValueError(f"{k} must be a non-negative integer.")
+                params[k] = int(fval)
+        for k, v in (("--normshift", normshift), ("--normsizediff", normsizediff), ("--normdist", normdist)):
+            if _maybe(v) is not None:
+                fval = float(v)
+                if not math.isfinite(fval) or fval < 0.0:
+                    raise ValueError(f"{k} must be a finite number >= 0.")
+                params[k] = fval
+        if _maybe(testfilter) is not None and str(testfilter).strip():
+            params["--testfilter"] = str(testfilter).strip()
+        if _maybe(truthfilter) is not None and str(truthfilter).strip():
+            params["--truthfilter"] = str(truthfilter).strip()
+    except (ValueError, TypeError) as ve:
+        return html.Div(f"❌ Invalid SVbenchmark parameter: {ve}", style={"color": "red"}), html.Ul([html.Li("No output.")]), dash.no_update, dash.no_update, None
+
+    if bed_path:
+        params["--includebed"] = bed_path
+
+    status_div, svb_paths = run_svbenchmark_pipeline(
+        truth_choice,
+        truth_vcf_uploaded=truth_vcf_path,
+        test_vcf=test_vcf_path,
+        reference_fa=reference_fa,
+        params=params,
+    )
+    if not isinstance(svb_paths, dict):
+        return status_div, html.Ul([]), dash.no_update, dash.no_update, None
+
+    try:
+        metrics_preview, visuals_block = build_svbenchmark_comparison_outputs(svb_paths, create_exports=True)
+    except Exception as e:
+        return status_div, html.Ul([]), html.Div(f"❌ SVbenchmark render error: {e}", style={"color": "red"}), html.Div(), svb_paths
+
+    return status_div, html.Ul([]), metrics_preview, visuals_block, svb_paths
+
+################### SVBENCHMARK FUNCTIONS END ########################
 def write_circos_html_viewer(json_path, html_path, title="Circos Viewer"):
     """
     Creates a standalone HTML viewer for Circos JSON output.
@@ -2715,14 +3242,15 @@ def write_circos_html_viewer(json_path, html_path, title="Circos Viewer"):
     with open(json_path, "r", encoding="utf-8") as f:
         circos_data = json.load(f)
 
-    embedded_json = json.dumps(circos_data).replace("</", "<\\/")
+    safe_title = html_lib.escape(str(title))
+    embedded_json = json.dumps(circos_data).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
 
     html_content = f"""
 <!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
-<title>{title}</title>
+<title>{safe_title}</title>
 <style>
     body {{
         font-family: Arial, sans-serif;
@@ -2764,7 +3292,7 @@ def write_circos_html_viewer(json_path, html_path, title="Circos Viewer"):
 </head>
 <body>
 
-<h2>{title}</h2>
+<h2>{safe_title}</h2>
 <div class="note">
 This standalone HTML file visualizes the exported Circos JSON. 
 The original JSON file is preserved for reproducibility.
@@ -2920,7 +3448,11 @@ tracks.forEach((track, trackIndex) => {{
 
     const item = document.createElement("div");
     item.className = "legend-item";
-    item.innerHTML = `<span class="box" style="background:${{color}}"></span>${{track.name || "Track " + (trackIndex + 1)}}`;
+    const swatch = document.createElement("span");
+    swatch.className = "box";
+    swatch.style.background = String(color || "#95a5a6");
+    item.appendChild(swatch);
+    item.appendChild(document.createTextNode(String(track.name || ("Track " + (trackIndex + 1)))));
     legendDiv.appendChild(item);
 }});
 </script>
@@ -2948,10 +3480,13 @@ def update_threshold_slider_range(json_data, source_type, active_tab):
         return 10, {i: str(i) for i in range(11)}
 
     try:
-        df = pd.read_json(io.StringIO(json_data))
+        df = pd.read_json(io.StringIO(json_data["data"]))
         if df is None or "QUAL" not in df.columns:
             return 10, {i: str(i) for i in range(11)}
-        max_threshold = min(30, df["QUAL"].max() / 200)
+        qual = pd.to_numeric(df["QUAL"], errors="coerce").dropna()
+        if qual.empty:
+            return 10, {i: str(i) for i in range(11)}
+        max_threshold = min(30, max(10, float(qual.max()) / 200.0))
         return max_threshold, {i: str(i) for i in range(0, int(max_threshold) + 1)}
     except Exception:
         return 10, {i: str(i) for i in range(11)}
@@ -2981,14 +3516,14 @@ def toggle_manhattan_controls(selected):
     [Input('filtered-data', 'data')],
     [State('main-tabs', 'active_tab')]
 )
-def update_manhattan_svtypes(json_data, active_tab):
+def update_viz_manhattan_svtypes(json_data, active_tab):
     if active_tab != 'tab-visualization':
         raise dash.exceptions.PreventUpdate
 
     if not json_data:
         return []
 
-    df = pd.read_json(io.StringIO(json_data))
+    df = pd.read_json(io.StringIO(json_data["data"]))
     if "SVTYPE" not in df.columns:
         return []
 
@@ -2997,11 +3532,15 @@ def update_manhattan_svtypes(json_data, active_tab):
     
 @app.callback(
     Output('visualize-status', 'children'),
-    Input('visualize-button', 'n_clicks'),
+    Input('filtered-data', 'data'),
+    Input('uploaded-file-path', 'data'),
+    Input('selected-input-source', 'data'),
     prevent_initial_call=True
 )
-def show_status(n_clicks):
-    return get_variant_extraction_status()
+def show_status(parsed, file_path, source):
+    if isinstance(parsed, dict) and parsed.get("path") == file_path and parsed.get("source") == source:
+        return get_variant_extraction_status()
+    return ""
     
 @app.callback(
     Output('selected-input-source', 'data'),
@@ -3036,23 +3575,25 @@ def handle_uploaded_files(list_of_contents, list_of_names, list_of_dates):
 
     # ✅ One visualization run folder is created only when a new input file is uploaded
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    run_dir = os.path.abspath(os.path.join(VISUALIZATION_OUTPUT_DIR, f"run_{timestamp}"))
+    run_dir = os.path.abspath(os.path.join(session_path(VISUALIZATION_OUTPUT_DIR), f"run_{timestamp}_{uuid.uuid4().hex[:6]}"))
 
     inputs_dir = os.path.join(run_dir, "inputs")
     tables_dir = os.path.join(run_dir, "tables")
     figures_dir = os.path.join(run_dir, "figures")
     downloads_dir = os.path.join(run_dir, "downloads")
 
-    os.makedirs(inputs_dir, exist_ok=True)
-    os.makedirs(tables_dir, exist_ok=True)
-    os.makedirs(figures_dir, exist_ok=True)
-    os.makedirs(downloads_dir, exist_ok=True)
+    os.makedirs(inputs_dir, exist_ok=False)
+    os.makedirs(tables_dir, exist_ok=False)
+    os.makedirs(figures_dir, exist_ok=False)
+    os.makedirs(downloads_dir, exist_ok=False)
 
     file_path = ""
     children = []
 
     for contents, filename, date in zip(list_of_contents, list_of_names, list_of_dates):
-        safe_filename = os.path.basename(filename)
+        safe_filename = os.path.basename(str(filename or ""))
+        if safe_filename in ("", ".", ".."):
+            continue
 
         # ✅ Save uploaded input directly inside the run-specific inputs folder
         file_path = os.path.abspath(os.path.join(inputs_dir, safe_filename))
@@ -3094,7 +3635,24 @@ def handle_uploaded_files(list_of_contents, list_of_names, list_of_dates):
     prevent_initial_call=True
 )
 def extract_variant_types_callback(n_clicks, file_path, source_type):
-    return extract_variant_types(file_path, source_type)
+    if not owned_file(file_path, VISUALIZATION_OUTPUT_DIR):
+        return [], None
+    options, data = extract_variant_types(file_path, source_type)
+    return options, {"path": file_path, "source": source_type, "data": data} if data else None
+
+@app.callback(
+    Output({"type": "svb-circos-figure", "scope": MATCH}, "children"),
+    Input({"type": "svb-circos-chromosomes", "scope": MATCH}, "value"),
+    Input({"type": "svb-circos-svtypes", "scope": MATCH}, "value"),
+    Input({"type": "svb-circos-categories", "scope": MATCH}, "value"),
+    Input({"type": "svb-circos-view", "scope": MATCH}, "value"),
+    State({"type": "svb-circos-data", "scope": MATCH}, "data"),
+    prevent_initial_call=True,
+)
+def filter_svbenchmark_circos(chromosomes, svtypes, categories, view, data):
+    figure = svbenchmark_circos_figure(data, chromosomes, svtypes, categories, view)
+    return svbenchmark_circos_graph(figure, view)
+
 
 @app.callback(
     Output("visual_output", "children"),
@@ -3104,17 +3662,20 @@ def extract_variant_types_callback(n_clicks, file_path, source_type):
     Input('filtered-data', 'data'),
     Input('manhattan-svtype-selector', 'value'),
     Input('manhattan-threshold-slider', 'value'),
-    State('selected-input-source', 'data'),
+    Input('selected-input-source', 'data'),
     State('visualization-run-dir', 'data'),
     prevent_initial_call=True
 )
 def render_selected_visuals(selected, file_path, selected_svtype, json_data, svtypes_manhattan, threshold_value, source_type, viz_run_dir):
     # ✅ Use the existing run folder created during upload.
     # Do NOT create a new run folder when the user switches visualization type.
+    if file_path and not owned_file(file_path, VISUALIZATION_OUTPUT_DIR):
+        return [html.Div("❌ Invalid file path outside allowed storage.", style={"color": "red"})]
+
     if not viz_run_dir:
         if file_path and os.path.exists(file_path):
             p = Path(file_path).resolve()
-            if p.parent.name == "inputs":
+            if p.parent.name == "inputs" and is_under(p.parent.parent, session_path(VISUALIZATION_OUTPUT_DIR)):
                 viz_run_dir = str(p.parent.parent)
             else:
                 return [html.Div(
@@ -3127,27 +3688,24 @@ def render_selected_visuals(selected, file_path, selected_svtype, json_data, svt
                 style={"color": "red"}
             )]
 
+    if not (is_under(viz_run_dir, session_path(VISUALIZATION_OUTPUT_DIR))
+            and owned_file(file_path, VISUALIZATION_OUTPUT_DIR)
+            and is_under(file_path, os.path.join(viz_run_dir, "inputs"))):
+        return [html.Div("❌ Invalid visualization run directory.", style={"color": "red"})]
+
     viz_run_dir = os.path.abspath(viz_run_dir)
 
-    inputs_dir = os.path.join(viz_run_dir, "inputs")
-    tables_dir = os.path.join(viz_run_dir, "tables")
-    figures_dir = os.path.join(viz_run_dir, "figures")
-    circos_dir = os.path.join(viz_run_dir, "circos")
-    downloads_dir = os.path.join(viz_run_dir, "downloads")
-
-    os.makedirs(inputs_dir, exist_ok=True)
-    os.makedirs(tables_dir, exist_ok=True)
-    os.makedirs(figures_dir, exist_ok=True)
-    os.makedirs(circos_dir, exist_ok=True)
-    os.makedirs(downloads_dir, exist_ok=True)
-
+    is_svbenchmark = source_type == "svbenchmark"
     visuals = []
+    circos_export = None
+    extra_files = {}
 
-    # ✅ Load filtered data from JSON
-    if not json_data:
+    # When a new file arrives, wait for data parsed from that file.
+    if (not isinstance(json_data, dict) or json_data.get("path") != file_path
+            or json_data.get("source") != source_type or not json_data.get("data")):
         return [html.Div("")]
 
-    df = pd.read_json(io.StringIO(json_data))
+    df = pd.read_json(io.StringIO(json_data["data"]))
     if df is None or df.empty:
         return [html.Div("⚠️ No valid structural variant data to display.")]
     if not selected:
@@ -3162,7 +3720,7 @@ def render_selected_visuals(selected, file_path, selected_svtype, json_data, svt
             if selected_svtype and selected_svtype != "ALL":
                 df_basic = df_basic[df_basic["SVTYPE"] == selected_svtype]
 
-            figures = plot_vcf_data(df_basic)
+            figures = plot_vcf_data(df_basic, all_chromosomes=is_svbenchmark)
 
             visuals.append(
                 dbc.Card([
@@ -3197,7 +3755,7 @@ def render_selected_visuals(selected, file_path, selected_svtype, json_data, svt
     # ✅ Sankey
     if selected == "sankey":
         try:
-            visuals.append(plot_sankey(df))
+            visuals.append(plot_sankey(df, all_chromosomes=is_svbenchmark))
             visuals.append(html.Hr(style={"marginTop": "30px", "marginBottom": "30px"}))
 
         except Exception as e:
@@ -3206,25 +3764,16 @@ def render_selected_visuals(selected, file_path, selected_svtype, json_data, svt
     # ✅ Clustergram
     if selected == "clustergram":
         try:
-            df_cluster = df.copy()
-            df_cluster["CHROM"] = df_cluster["CHROM"].astype(str).str.strip()
-            valid_chroms = [str(i) for i in range(1, 23)] + ["X", "Y"]
-            df_cluster["CHROM"] = df_cluster["CHROM"].apply(
-                lambda x: x if x.startswith("chr") and x[3:] in valid_chroms
-                else f"chr{x}" if x in valid_chroms
-                else None
-            )
-            df_cluster = df_cluster.dropna(subset=["CHROM"])
-    
-            pivot_df = df_cluster.groupby(["CHROM", "SVTYPE"]).size().unstack(fill_value=0)
-            chrom_order = [f"chr{i}" for i in range(1, 23)] + ["chrX", "chrY"]
-            available_chroms = [c for c in chrom_order if c in pivot_df.index]
-
-
+            chromosomes = df["CHROM"].astype(str).str.strip().str.replace("^chr", "", regex=True)
+            if not is_svbenchmark:
+                chromosomes = chromosomes[chromosomes.isin([str(i) for i in range(1, 23)] + ["X", "Y"])]
+            available_chroms = sort_chromosomes("chr" + chromosomes)
             if not available_chroms:
                 visuals.append(html.Div("⚠️ No available chromosomes for clustergram."))
             else:
-                clustergram_component = plot_clustergram(df, available_chroms)
+                clustergram_component = plot_clustergram(
+                    df, available_chroms, selected_svtype=selected_svtype, all_chromosomes=is_svbenchmark,
+                )
                 
                 visuals.append(html.Div([
                     html.Label("Rows to display (chromosomes)", style={"marginTop": "10px"}),
@@ -3266,7 +3815,8 @@ def render_selected_visuals(selected, file_path, selected_svtype, json_data, svt
                     if pd.notnull(x) and isinstance(x, str) and re.search(r"SVLEN=-?\d+", x)
                     else None
                 )
-            visuals.append(plot_manhattan(df, svtypes_to_plot, threshold_value))
+            thr_val = threshold_value if threshold_value is not None else 6
+            visuals.append(plot_manhattan(df, svtypes_to_plot, thr_val, scaled_qual_label=source_type == "svbenchmark"))
             visuals.append(html.Hr(style={"marginTop": "30px", "marginBottom": "30px"}))
 
         except Exception as e:
@@ -3275,98 +3825,90 @@ def render_selected_visuals(selected, file_path, selected_svtype, json_data, svt
     # ✅ Circos
     if selected == "circos":
         try:
-            # ── .vcf.gz decompression ──────────────────────────────────────
-            # vcf_to_circos_json() expects plain-text VCF.
-            # If the user uploaded a gzipped file, decompress it first so the
-            # rest of the block can treat it as a regular .vcf file.
-            if file_path.endswith(".vcf.gz"):
-                file_path = _ensure_plain_vcf_for_circos(file_path)
+            if file_path.lower().endswith((".vcf", ".vcf.gz")):
+                downloads_dir = os.path.join(viz_run_dir, "downloads")
+                os.makedirs(downloads_dir, exist_ok=True)
+                circos_export = tempfile.TemporaryDirectory(dir=downloads_dir)
+                vcf_stem = os.path.basename(file_path).removesuffix(".gz").removesuffix(".vcf")
+                json_name = f"{vcf_stem}_circos.json"
+                viewer_name = f"{vcf_stem}_circos_viewer.html"
+                json_path = os.path.join(circos_export.name, json_name)
+                html_viewer_path = os.path.join(circos_export.name, viewer_name)
 
-            if str(file_path).lower().endswith((".vcf", ".vcf.gz")):
-                vcf_filename = os.path.basename(file_path)
-                timestamp = time.strftime("%Y%m%d_%H%M%S")
-                
-                vcf_stem = os.path.basename(file_path)
-                vcf_stem = (
-                    vcf_stem
-                    .replace(".vcf.gz.decompressed.vcf", "")
-                    .replace(".vcf.gz", "")
-                    .replace(".vcf", "")
-                )
-                
-                json_filename = f"{vcf_stem}_circos.json"
-                json_path = os.path.join(circos_dir, json_filename)
-
-                vcf_to_circos_json(file_path, json_path, source_type)
-                html_viewer_path = os.path.join(circos_dir, f"{vcf_stem}_circos_viewer.html")
-                
-                write_circos_html_viewer(
-                    json_path=json_path,
-                    html_path=html_viewer_path,
-                    title=f"Circos Viewer - {vcf_stem}"
-                )
-                
-                visuals.append(
-                    html.Div([
-                        html.Div(f"✅ Circos JSON saved: {json_path}"),
-                        html.Div(f"✅ Circos HTML viewer saved: {html_viewer_path}")
-                    ])
-                )
+                if is_svbenchmark:
+                    data = build_svbenchmark_circos_data(
+                        [(file_path, svbenchmark_artifact_category(file_path))], json_data.get("contig_lengths")
+                    )
+                    panel, figure = build_svbenchmark_circos_panel(data, "visualization")
+                    with open(json_path, "w", encoding="utf-8") as f:
+                        json.dump(data, f)
+                    figure.write_html(html_viewer_path)
+                    visuals.append(panel)
+                else:
+                    vcf_to_circos_json(file_path, json_path, source_type)
+                    write_circos_html_viewer(json_path, html_viewer_path, title=f"Circos Viewer - {vcf_stem}")
+                extra_files = {
+                    f"circos/{json_name}": json_path,
+                    f"circos/{viewer_name}": html_viewer_path,
+                }
+                visuals.append(html.Div("Circos JSON and HTML viewer are included in the download."))
             elif file_path.endswith(".json"):
                 json_path = file_path
-                visuals.append(html.Div(f"✅ Using uploaded Circos JSON file: {os.path.basename(json_path)} (Full path: {json_path})"))
+                visuals.append(html.Div(f"✅ Using uploaded Circos JSON file: {os.path.basename(json_path)}"))
             else:
+                json_path = None
                 visuals.append(html.Div("❌ Invalid file. Please upload a `.vcf`, `.vcf.gz`, or `.json` file."))
 
-            with open(json_path, "r") as f:
-                circos_data = json.load(f)
-                available_svtypes = [track["name"] for track in circos_data.get("tracks", [])]
-                svtype_colors = {track["name"]: track.get("color", "#95a5a6") for track in circos_data.get("tracks", [])}
-            # ✅ Initial Circos render
-            initial_circos_plot = plot_circos(graph_type="histogram", selected_svtypes=available_svtypes, circos_data=circos_data, svtype_color_map=svtype_colors)
+            if json_path and os.path.exists(json_path) and not is_svbenchmark:
+                with open(json_path, "r") as f:
+                    circos_data = json.load(f)
+                    available_svtypes = [track["name"] for track in circos_data.get("tracks", [])]
+                    svtype_colors = {track["name"]: track.get("color", "#95a5a6") for track in circos_data.get("tracks", [])}
+                # ✅ Initial Circos render
+                initial_circos_plot = plot_circos(graph_type="histogram", selected_svtypes=available_svtypes, circos_data=circos_data, svtype_color_map=svtype_colors)
 
-            visuals.extend([
-                dcc.Store(id='circos-data-store', data=circos_data),
-                dcc.Store(id='svtype-colors-store', data=svtype_colors),
-            
-                html.Div([
-                    html.Label("Graph Type:"),
-                    dcc.Dropdown(
-                        id="graph-type-dropdown",
-                        options=[
-                            {"label": "Histogram", "value": "histogram"}
-                        ],
-                        value="histogram",
-                        clearable=False,
-                        style={"width": "200px"}
+                visuals.extend([
+                    dcc.Store(id='circos-data-store', data=circos_data),
+                    dcc.Store(id='svtype-colors-store', data=svtype_colors),
+
+                    html.Div([
+                        html.Label("Graph Type:"),
+                        dcc.Dropdown(
+                            id="graph-type-dropdown",
+                            options=[
+                                {"label": "Histogram", "value": "histogram"}
+                            ],
+                            value="histogram",
+                            clearable=False,
+                            style={"width": "200px"}
+                        )
+                    ], style={"marginTop": "20px"}),
+
+                    html.Div([
+                        html.Label("Select SV Types:"),
+                        dcc.Dropdown(
+                            id="svtype-filter-dropdown",
+                            options=[{"label": sv, "value": sv} for sv in available_svtypes],
+                            value=available_svtypes,
+                            multi=True,
+                            style={"width": "400px"}
+                        )
+                    ], id="svtype-dropdown-container", style={"marginTop": "10px"}),
+
+                    # ✅ Now Circos appears immediately
+                    html.Div(
+                        initial_circos_plot,
+                        id="circos-container",
+                        style={"marginTop": "20px"}
+                    ),
+
+                    html.Div(
+                        "Hover over a data point to see more info.",
+                        id="default-circos-output",
+                        style={"marginTop": "20px"}
                     )
-                ], style={"marginTop": "20px"}),
-            
-                html.Div([
-                    html.Label("Select SV Types:"),
-                    dcc.Dropdown(
-                        id="svtype-filter-dropdown",
-                        options=[{"label": sv, "value": sv} for sv in available_svtypes],
-                        value=available_svtypes,
-                        multi=True,
-                        style={"width": "400px"}
-                    )
-                ], id="svtype-dropdown-container", style={"marginTop": "10px"}),
-            
-                # ✅ Now Circos appears immediately
-                html.Div(
-                    initial_circos_plot,
-                    id="circos-container",
-                    style={"marginTop": "20px"}
-                ),
-            
-                html.Div(
-                    "Hover over a data point to see more info.",
-                    id="default-circos-output",
-                    style={"marginTop": "20px"}
-                )
-            ])
-            visuals.append(html.Hr(style={"marginTop": "30px", "marginBottom": "30px"}))
+                ])
+                visuals.append(html.Hr(style={"marginTop": "30px", "marginBottom": "30px"}))
 
 
         except Exception as e:
@@ -3377,7 +3919,8 @@ def render_selected_visuals(selected, file_path, selected_svtype, json_data, svt
         zip_path, saved_files = create_run_export_package(
             run_dir=viz_run_dir,
             components=visuals,
-            zip_prefix="visualization_exports"
+            zip_prefix="visualization_exports",
+            extra_files=extra_files
         )
     
         download_card = make_zip_download_card(
@@ -3396,6 +3939,9 @@ def render_selected_visuals(selected, file_path, selected_svtype, json_data, svt
                 style={"color": "orange", "marginTop": "10px"}
             )
         )
+    finally:
+        if circos_export is not None:
+            circos_export.cleanup()
   #  elapsed_time = time.perf_counter() - start_time
   #  current_mem, peak_mem = tracemalloc.get_traced_memory()
    # tracemalloc.stop()
@@ -3423,18 +3969,23 @@ def render_selected_visuals(selected, file_path, selected_svtype, json_data, svt
     Output("clustergram-display-area", "children"),
     Input("clustergram-chromosome-selector", "value"),
     State("uploaded-file-path", "data"),
-    State("selected-input-source", "data")
+    State("selected-input-source", "data"),
+    State("variant-type-filter", "value"),
 )
-def update_clustergram(selected_chroms, file_path, source_type):
+def update_clustergram(selected_chroms, file_path, source_type, selected_svtype=None):
     if not selected_chroms:
         return html.Div("⚠️ Please select at least one chromosome.")
+    if not file_path or not owned_file(file_path, VISUALIZATION_OUTPUT_DIR):
+        return html.Div("❌ Invalid file path.")
     
     df = load_vcf_dataframe(file_path, source_type)
     if df is None or df.empty:
         return html.Div("❌ No valid data for Clustergram.")
 
     try:
-        return plot_clustergram(df, selected_chroms)
+        return plot_clustergram(
+            df, selected_chroms, selected_svtype=selected_svtype, all_chromosomes=source_type == "svbenchmark",
+        )
     except Exception as e:
         return html.Div(f"❌ Failed to render Clustergram: {e}")
 from dash.exceptions import PreventUpdate
@@ -3466,20 +4017,22 @@ def toggle_svtype_dropdown(graph_type):
 def show_event_data(value):
     if value:
         return [html.Div(f"{k.title()}: {v}") for k, v in value.items()]
-    return "Hover over a data point to see more info."
 ################### METRICS FUNCTIONS ########################
 @app.callback(
     [Output('output-metrics', 'children', allow_duplicate=True),
-     Output('summary-visualization-output', 'children', allow_duplicate=True)],
+     Output('summary-visualization-output', 'children', allow_duplicate=True),
+     Output('svbenchmark-metrics-output', 'children', allow_duplicate=True)],
     Input('metrics-input-source', 'value'),
     prevent_initial_call=True
 )
 def clear_other_output(comp_type):
     if comp_type == 'truvari':
-        return dash.no_update, ""  # ✅ Keep SURVIVOR, clear Eval
+        return dash.no_update, "", ""
     elif comp_type == 'evalsvcallers':
-        return "", dash.no_update  # ✅ Clear SURVIVOR, keep Eval
-    return "", ""
+        return "", dash.no_update, ""
+    elif comp_type == 'svbenchmark':
+        return "", "", dash.no_update
+    return "", "", ""
 
 
 @app.callback(
@@ -3491,6 +4044,8 @@ def render_upload_section(source):
         return get_truvari_upload_section()
     elif source == 'evalsvcallers':
         return get_evalsvcallers_upload_section()
+    elif source == 'svbenchmark':
+        return get_svbenchmark_upload_section()
     #return html.Div("Please select a tool.", style={'fontFamily': '"Times New Roman", Times, serif'})
 @app.callback(
     Output('caller-upload-status', 'children'),
@@ -3569,9 +4124,9 @@ def process_truvari_file(n_clicks, contents, filename):
         try:
             timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             run_dir = os.path.abspath(
-                os.path.join(METRICS_OUTPUT_DIR, f"metrics_run_truvari_{timestamp}")
-            )            
-            os.makedirs(run_dir, exist_ok=True)
+                os.path.join(session_path(METRICS_OUTPUT_DIR), f"metrics_run_truvari_{timestamp}_{uuid.uuid4().hex[:6]}")
+            )
+            os.makedirs(run_dir, exist_ok=False)
             save_metrics_uploaded_input(contents, filename, run_dir)
             zip_path, saved_files = create_run_export_package(
                 run_dir=run_dir,
@@ -3624,7 +4179,7 @@ def process_evalsvcallers_file(n_clicks, contents, filename):
     if not n_clicks:
         raise dash.exceptions.PreventUpdate
 
-    if not contents or not filename.endswith(".eval.txt"):
+    if not contents or not filename or not str(filename).endswith(".eval.txt"):
         return html.Div("⚠️ Please upload a valid .eval.txt file.",style={'fontFamily': '"Times New Roman", Times, serif'})
 
     try:
@@ -3635,9 +4190,9 @@ def process_evalsvcallers_file(n_clicks, contents, filename):
             timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         
             run_dir = os.path.abspath(
-                os.path.join(METRICS_OUTPUT_DIR, f"metrics_run_evalsvcallers_{timestamp}")
+                os.path.join(session_path(METRICS_OUTPUT_DIR), f"metrics_run_evalsvcallers_{timestamp}_{uuid.uuid4().hex[:6]}")
             )
-            os.makedirs(run_dir, exist_ok=True)
+            os.makedirs(run_dir, exist_ok=False)
         
             save_metrics_uploaded_input(contents, filename, run_dir)
         
@@ -3681,6 +4236,70 @@ def show_eval_file_upload_status(contents, filename):
         return html.Div(f"✅ '{filename}' uploaded successfully.", style={'color': 'green','fontFamily': '\"Times New Roman\", Times, serif'})
     return html.Div("❌ Upload failed.", style={'color': 'red','fontFamily': '\"Times New Roman\", Times, serif'})
 
+
+@app.callback(
+    Output("svbenchmark-metrics-output", "children"),
+    Input("process-svb-button", "n_clicks"),
+    State("upload-svb-file", "contents"),
+    State("upload-svb-file", "filename"),
+    prevent_initial_call=True
+)
+def process_svbenchmark_file(n_clicks, contents, filename):
+    if not n_clicks:
+        raise dash.exceptions.PreventUpdate
+
+    if not contents:
+        return html.Div(
+            "⚠️ Please upload a valid SVbenchmark .report file.",
+            style={'fontFamily': '"Times New Roman", Times, serif'}
+        )
+
+    try:
+        df = parse_svbenchmark_file(contents)
+        metrics_components = generate_svbenchmark_visuals(df)
+
+        try:
+            timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            run_dir = os.path.abspath(
+                os.path.join(session_path(METRICS_OUTPUT_DIR), f"metrics_run_svbenchmark_{timestamp}_{uuid.uuid4().hex[:6]}")
+            )
+            os.makedirs(run_dir, exist_ok=False)
+            save_metrics_uploaded_input(contents, filename or "svbenchmark.report", run_dir)
+            zip_path, saved_files = create_run_export_package(
+                run_dir=run_dir,
+                components=metrics_components,
+                zip_prefix="svbenchmark_metrics_exports"
+            )
+            download_card = make_zip_download_card(
+                tool_name="metrics",
+                run_dir=run_dir,
+                zip_path=zip_path,
+                saved_files=saved_files
+            )
+            return html.Div([metrics_components, download_card])
+        except Exception as e:
+            return html.Div([
+                metrics_components,
+                html.Div(f"⚠️ Export package could not be created: {e}", style={"color": "orange"})
+            ])
+    except Exception as e:
+        return html.Div(
+            f"❌ Error processing file: {e}",
+            style={'fontFamily': '"Times New Roman", Times, serif'}
+        )
+
+
+@app.callback(
+    Output('upload-svb-txt-status', 'children'),
+    Input('upload-svb-file', 'contents'),
+    State('upload-svb-file', 'filename'),
+    prevent_initial_call=True
+)
+def show_svb_file_upload_status(contents, filename):
+    if contents and filename:
+        return html.Div(f"✅ '{filename}' uploaded successfully.", style={'color': 'green', 'fontFamily': '"Times New Roman", Times, serif'})
+    return html.Div("❌ Upload failed.", style={'color': 'red', 'fontFamily': '"Times New Roman", Times, serif'})
+
 ################### DOWNLOAD ROUTES ########################
 @app.server.route('/download/example_data_zip')
 def download_example_data_zip():
@@ -3688,33 +4307,52 @@ def download_example_data_zip():
         return "example_data folder not found. Please place it next to app.py.", 404
 
     zip_path = os.path.join(EXAMPLE_DOWNLOAD_DIR, "SV-EViz_example_data.zip")
-
-    if os.path.exists(zip_path):
-        os.remove(zip_path)
-
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zipf:
-        for root, dirs, files in os.walk(EXAMPLE_DATA_DIR):
+    with EX_ZIP_LOCK:
+        latest_src_mtime = 0.0
+        for root, _, files in os.walk(EXAMPLE_DATA_DIR):
             for file in files:
-                abs_path = os.path.join(root, file)
+                latest_src_mtime = max(latest_src_mtime, os.path.getmtime(os.path.join(root, file)))
 
-                # ZIP dosyasının kendisini yanlışlıkla ekleme
-                if os.path.abspath(abs_path) == os.path.abspath(zip_path):
-                    continue
-
-                rel_path = os.path.relpath(abs_path, os.path.dirname(EXAMPLE_DATA_DIR))
-                zipf.write(abs_path, rel_path)
+        needs_rebuild = (
+            not os.path.exists(zip_path)
+            or os.path.getsize(zip_path) == 0
+            or os.path.getmtime(zip_path) < latest_src_mtime
+        )
+        if needs_rebuild:
+            os.makedirs(EXAMPLE_DOWNLOAD_DIR, exist_ok=True)
+            fd, tmp_zip = tempfile.mkstemp(dir=EXAMPLE_DOWNLOAD_DIR, suffix=".zip.tmp")
+            os.close(fd)
+            try:
+                with zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_DEFLATED) as zipf:
+                    for root, _, files in os.walk(EXAMPLE_DATA_DIR):
+                        for file in files:
+                            abs_path = os.path.join(root, file)
+                            if abs_path.lower().endswith(".zip"):
+                                continue
+                            rel_path = os.path.relpath(abs_path, os.path.dirname(EXAMPLE_DATA_DIR))
+                            zipf.write(abs_path, rel_path)
+                os.replace(tmp_zip, zip_path)
+            finally:
+                if os.path.exists(tmp_zip):
+                    try:
+                        os.remove(tmp_zip)
+                    except OSError:
+                        pass
 
     return flask.send_file(
         zip_path,
         as_attachment=True,
         download_name="SV-EViz_example_data.zip"
-    )    
+    )
+
+
 @app.server.route('/download/run_zip/<tool_name>/<run_name>/<zip_name>')
 def download_run_zip(tool_name, run_name, zip_name):
     allowed_roots = {
         "survivor": SURVIVOR_OUTPUT_DIR,
         "evalsvcallers": EVAL_OUTPUT_DIR,
         "truvari": TRUVARI_OUTPUT_DIR,
+        "svbenchmark": SVBENCHMARK_OUTPUT_DIR,
         "visualization": VISUALIZATION_OUTPUT_DIR,
         "metrics": METRICS_OUTPUT_DIR,
     }
@@ -3722,26 +4360,47 @@ def download_run_zip(tool_name, run_name, zip_name):
     if tool_name not in allowed_roots:
         return "Invalid tool name.", 404
 
-    safe_run_name = os.path.basename(run_name)
-    safe_zip_name = os.path.basename(zip_name)
+    if (
+        run_name in ("", ".", "..")
+        or zip_name in ("", ".", "..")
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", run_name)
+        or not re.fullmatch(r"[A-Za-z0-9._-]+\.zip", zip_name)
+    ):
+        return "Invalid archive path.", 400
 
-    zip_dir = os.path.abspath(
-        os.path.join(allowed_roots[tool_name], safe_run_name, "downloads")
-    )
+    return _send_private_file(allowed_roots[tool_name], os.path.join(run_name, "downloads", zip_name))
 
-    return flask.send_from_directory(zip_dir, safe_zip_name, as_attachment=True)
+
+def _send_private_file(root, relative_path):
+    parts = relative_path.split("/")
+    if "\\" in relative_path or any(part in ("", ".", "..", "upload_cache") for part in parts):
+        flask.abort(404)
+    path = owned_file(os.path.join(session_path(root), relative_path), root)
+    if not path:
+        flask.abort(404)
+    response = flask.send_file(path, as_attachment=True)
+    response.cache_control.private = True
+    return response
+
+
 @app.server.route('/download/survivor/<path:filename>')
 def download_survivor_file(filename):
-    survivor_dir = os.path.join(app.server.root_path, 'uploaded_files', 'survivor_output')
-    return flask.send_from_directory(survivor_dir, filename, as_attachment=True)
+    return _send_private_file(SURVIVOR_OUTPUT_DIR, filename)
+
 
 @app.server.route('/download/evalsvcallers/<path:filename>')
 def download_eval_file(filename):
-    return flask.send_from_directory('./uploaded_files/evalsvcallers_output', filename, as_attachment=True)
+    return _send_private_file(EVAL_OUTPUT_DIR, filename)
+
 
 @app.server.route('/download/visualization/<path:filename>')
 def download_visualization_file(filename):
-    return serve_file_for_download(filename)
+    return _send_private_file(VISUALIZATION_OUTPUT_DIR, filename)
+
+
+@app.server.route('/download/<path:unmatched>')
+def download_unmatched(unmatched):
+    return "Not Found.", 404
 
 ################### RUN APP ########################
 from layouts.example_workflows import register_example_workflows
@@ -3755,6 +4414,8 @@ register_example_workflows(
 
         "VISUALIZATION_OUTPUT_DIR": VISUALIZATION_OUTPUT_DIR,
         "METRICS_OUTPUT_DIR": METRICS_OUTPUT_DIR,
+        "SVBENCHMARK_OUTPUT_DIR": SVBENCHMARK_OUTPUT_DIR,
+        "TRUVARI_OUTPUT_DIR": TRUVARI_OUTPUT_DIR,
 
         "run_survivor_merge": run_survivor_merge,
         "load_vcf_dataframe": load_vcf_dataframe,
@@ -3771,6 +4432,8 @@ register_example_workflows(
         "generate_truvari_visuals": generate_truvari_visuals,
         "parse_evalsvcallers_file": parse_evalsvcallers_file,
         "generate_evalsvcallers_visuals": generate_evalsvcallers_visuals,
+        "parse_svbenchmark_file": parse_svbenchmark_file,
+        "generate_svbenchmark_visuals": generate_svbenchmark_visuals,
         
         # EvalSVcallers example workflow
         "run_eval_conversion": run_conversion,
@@ -3780,6 +4443,9 @@ register_example_workflows(
         "plot_manhattan_truvari": plot_manhattan_truvari,
         "vcf_to_circos_json_truvari": vcf_to_circos_json_truvari,
 
+        # SVbenchmark example workflow
+        "build_svbenchmark_comparison_outputs": build_svbenchmark_comparison_outputs,
+
         # Shared controls
         "get_manhattan_controls": get_manhattan_controls,
         
@@ -3787,7 +4453,12 @@ register_example_workflows(
         "make_zip_download_card": make_zip_download_card,
     }
 )
+
+# Register Dash's component scripts before a worker can accept concurrent requests.
+# Dash 2.18.2 marks first-request setup as started before registering those scripts.
+app._setup_server()
+
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", debug=False, port=8040)
+    app.run(host="0.0.0.0", debug=False, port=int(os.environ.get("PORT", "8040")))
     #app.run_server(debug=True, port=8040)
 

@@ -18,6 +18,11 @@ RUN apt-get update && apt-get install -y \
     bcftools \
     samtools \
     tabix \
+    bedtools \
+    edlib-aligner \
+    liblog-log4perl-perl \
+    libmodule-build-perl \
+    liblist-moreutils-perl \
     chromium \
     && rm -rf /var/lib/apt/lists/*
 
@@ -34,23 +39,34 @@ WORKDIR /app
 # Copy requirements first for better Docker cache
 COPY requirements.txt .
 
-# Install Python packages
-RUN pip install --upgrade "pip<25" wheel \
-    && pip install "setuptools==57.5.0" \
-    && pip install --no-build-isolation --no-cache-dir --timeout 300 --retries 10 -r requirements.txt
+# Dash Bio's legacy setup requires old setuptools. Build only its wheel there.
+# Use setuptools with pyproject support for pywfa and pkg_resources for bwapy.
+RUN python -m pip install --no-cache-dir "pip==24.3.1" "setuptools==75.8.0" "wheel==0.45.1" "Cython==3.0.12" \
+    && python -m venv /tmp/dash-bio-build \
+    && /tmp/dash-bio-build/bin/python -m pip install --no-cache-dir "setuptools==57.5.0" "wheel==0.45.1" \
+    && /tmp/dash-bio-build/bin/python -m pip wheel --no-cache-dir --no-deps --no-build-isolation \
+        --wheel-dir /tmp/dash-bio-wheels "$(grep '^dash-bio==' requirements.txt)" \
+    && python -m pip install --no-cache-dir --no-build-isolation --timeout 300 --retries 10 \
+        --find-links /tmp/dash-bio-wheels --only-binary=dash-bio -r requirements.txt \
+    && python -m pip check \
+    && python -c "import dash_bio, pywfa.align, truvari" \
+    && rm -rf /tmp/dash-bio-build /tmp/dash-bio-wheels
 
 # Copy all app files into container
 COPY . .
 
-# Make sure Perl scripts & SURVIVOR binary are executable
-RUN find EvalSVcallers-master/scripts -name "*.pl" -exec chmod +x {} \; || true
-RUN chmod +x SURVIVOR/Debug/SURVIVOR || true
+# Make sure Perl scripts, compiled SURVIVOR binary, and SVanalyzer are built/executable
+RUN find EvalSVcallers-master/scripts -name "*.pl" -exec chmod +x {} \;
+RUN cd SURVIVOR/Debug && make clean && make && chmod +x SURVIVOR && cd ../..
+RUN chmod +x SVanalyzer/scripts/* SVanalyzer/scripts/misc/*
+RUN cd SVanalyzer && perl Build.PL && ./Build && ./Build install && cd ..
 
 # Create persistent app folders
 RUN mkdir -p uploaded_files \
     uploaded_files/survivor_output \
     uploaded_files/evalsvcallers_output \
     uploaded_files/truvari_output \
+    uploaded_files/svbenchmark_output \
     uploaded_files/visualization_output \
     uploaded_files/metrics_output \
     uploaded_files/reference_files \
@@ -59,5 +75,5 @@ RUN mkdir -p uploaded_files \
 # Expose port
 EXPOSE 8040
 
-# Run Dash app
-CMD ["python", "app.py"]
+# The container is supervised by Docker and does not need a Gunicorn control socket.
+CMD ["gunicorn", "--no-control-socket", "-b", "0.0.0.0:8040", "--workers", "2", "--threads", "4", "--timeout", "600", "app:server"]

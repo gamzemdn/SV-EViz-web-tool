@@ -1,0 +1,11 @@
+RECALL:
+Number of detected true variants (DTP): 6316
+Number of undetected true variants (FN): 21862
+Recall (DTP/(DTP+FN)): 22.41%
+
+PRECISION:
+Number of predictions that are true (PTP): 5750
+Number of false positives (FP): 652
+Precision (PTP/(PTP+FP)): 89.82%
+
+F1 (2*Recall*Precision/(Recall+Precision): 0.358759886691266

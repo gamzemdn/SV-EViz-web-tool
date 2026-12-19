@@ -1,5 +1,6 @@
 from pathlib import Path
 import os
+import uuid
 import shutil
 import base64
 import datetime
@@ -9,10 +10,28 @@ import pandas as pd
 import dash
 from dash import html, dcc, dash_table, Input, Output, State
 import dash_bootstrap_components as dbc
+from layouts.workspace_storage import session_path
+
 EXAMPLE_CREATE_EXPORTS = False
 
 def _example_root(deps):
     return Path(deps["APP_ROOT"]).resolve() / "example_data"
+
+def _svbenchmark_example_dir(deps):
+    return _example_root(deps) / "comparison" / "svbenchmark" / "full_genome"
+
+
+def _load_svbenchmark_example_manifest(path):
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("parameters"), dict):
+        raise ValueError("Missing SVbenchmark example parameters.")
+    lengths = manifest.get("contig_lengths")
+    if not isinstance(lengths, dict) or not lengths or any(
+        type(length) is not int or length <= 0 for length in lengths.values()
+    ):
+        raise ValueError("Invalid SVbenchmark example contig lengths.")
+    return manifest
+
 
 def file_to_dash_contents(file_path, mime="text/plain"):
     with open(file_path, "rb") as f:
@@ -117,7 +136,7 @@ def get_metrics_example_panel():
 
 def _make_run_dir(base_dir, prefix):
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    run_dir = Path(base_dir).resolve() / f"{prefix}_{timestamp}"
+    run_dir = Path(session_path(base_dir)).resolve() / f"{prefix}_{timestamp}_{uuid.uuid4().hex[:6]}"
     (run_dir / "inputs").mkdir(parents=True, exist_ok=True)
     (run_dir / "tables").mkdir(parents=True, exist_ok=True)
     (run_dir / "figures").mkdir(parents=True, exist_ok=True)
@@ -255,7 +274,8 @@ def register_example_workflows(app, deps):
                 "histogram",
                 available_svtypes_circos,
                 circos_data,
-                svtype_colors_circos
+                svtype_colors_circos,
+                component_id="surv-circos-plot",
             )
         except Exception as e:
             circos_html = html.Div(f"❌ Circos error: {e}", style={"color": "red"})
@@ -319,7 +339,7 @@ def register_example_workflows(app, deps):
             html.Div([
                 html.Label("Select Chromosomes for Clustergram:"),
                 dcc.Dropdown(
-                    id="clustergram-chromosome-selector",
+                    id="surv-clustergram-chromosome-selector",
                     options=[{"label": c, "value": c} for c in available_chroms],
                     value=available_chroms,
                     multi=True,
@@ -330,11 +350,31 @@ def register_example_workflows(app, deps):
 
             html.Br(),
             html.H4("Circos Visualization"),
-            circos_html,
+            html.Div([
+                html.Label("Graph Type:"),
+                dcc.Dropdown(
+                    id="surv-graph-type-dropdown",
+                    options=[{"label": "Histogram", "value": "histogram"}],
+                    value="histogram",
+                    clearable=False,
+                    style={"width": "200px"}
+                ),
+                html.Br(),
+                html.Label("Select SV Types:"),
+                dcc.Dropdown(
+                    id="surv-svtype-filter-dropdown",
+                    options=[{"label": sv, "value": sv} for sv in unique_svtypes],
+                    value=unique_svtypes,
+                    multi=True,
+                    style={"width": "400px"}
+                )
+            ], style={"marginBottom": "20px"}),
+            html.Div(circos_html, id="circos-output"),
 
             html.Br(),
             html.H4("Manhattan Visualization"),
-            manhattan_html
+            deps["get_manhattan_controls"]("surv-manhattan-slider", "surv-manhattan-selector", prefix="surv-"),
+            html.Div(manhattan_html, id="manhattan-output")
         ])
 
         if EXAMPLE_CREATE_EXPORTS:
@@ -406,6 +446,10 @@ def register_example_workflows(app, deps):
             src = ex_root / "visualization" / "evalsvcallers" / "NA12878_manta.TF.vcf"
             source_type = "evalsvcallers"
 
+        elif selected_source == "svbenchmark":
+            src = _svbenchmark_example_dir(deps) / "svbenchmark.falsepositives.vcf.gz"
+            source_type = "svbenchmark"
+
         else:
             src = ex_root / "visualization" / "caller-truvari" / "caller_lumpy.vcf"
             source_type = "caller"
@@ -413,10 +457,20 @@ def register_example_workflows(app, deps):
         if not src.exists():
             return _missing_file_box(src), dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update
 
+        if source_type == "svbenchmark":
+            try:
+                manifest = _load_svbenchmark_example_manifest(src.parent / "manifest.json")
+            except (OSError, ValueError):
+                error = html.Div("❌ SVbenchmark example metadata is missing or invalid.", style={"color": "red"})
+                return (error,) + (dash.no_update,) * 7
+
         run_dir = _make_run_dir(deps["VISUALIZATION_OUTPUT_DIR"], "example_visualization_run")
         copied_path = _copy_to_inputs(src, run_dir)
 
         options, json_data = deps["extract_variant_types"](copied_path, source_type)
+        parsed = {"path": copied_path, "source": source_type, "data": json_data} if json_data else None
+        if parsed and source_type == "svbenchmark":
+            parsed["contig_lengths"] = manifest["contig_lengths"]
 
         file_list = html.Ul([
             html.Li(
@@ -445,7 +499,7 @@ def register_example_workflows(app, deps):
             str(run_dir),
             options,
             "ALL",
-            json_data,
+            parsed,
             "basic"
         )
 
@@ -456,6 +510,7 @@ def register_example_workflows(app, deps):
         Output("metrics-example-status", "children"),
         Output("output-metrics", "children", allow_duplicate=True),
         Output("summary-visualization-output", "children", allow_duplicate=True),
+        Output("svbenchmark-metrics-output", "children", allow_duplicate=True),
         Input("load-metrics-example", "n_clicks"),
         State("metrics-input-source", "value"),
         prevent_initial_call=True
@@ -466,9 +521,10 @@ def register_example_workflows(app, deps):
 
         if not selected_source:
             return (
-                html.Div("⚠️ Please select Truvari or EvalSVcallers first.", style={"color": "orange"}),
+                html.Div("⚠️ Please select Truvari, EvalSVcallers, or SVbenchmark first.", style={"color": "orange"}),
                 dash.no_update,
-                dash.no_update
+                dash.no_update,
+                dash.no_update,
             )
 
         ex_root = _example_root(deps)
@@ -478,7 +534,7 @@ def register_example_workflows(app, deps):
             src = ex_root / "metrics" / "truvari_summary.json"
 
             if not src.exists():
-                return _missing_file_box(src), dash.no_update, dash.no_update
+                return _missing_file_box(src), dash.no_update, dash.no_update, dash.no_update
 
             contents = _file_to_upload_contents(src)
             _copy_to_inputs(src, run_dir)
@@ -486,30 +542,34 @@ def register_example_workflows(app, deps):
             df = deps["parse_truvari_file"](contents)
             metrics_components = deps["generate_truvari_visuals"](df)
 
-            zip_path, saved_files = deps["create_run_export_package"](
-                run_dir=run_dir,
-                components=metrics_components,
-                zip_prefix="truvari_metrics_example_exports"
-            )
+            children = [metrics_components]
+            if EXAMPLE_CREATE_EXPORTS:
+                zip_path, saved_files = deps["create_run_export_package"](
+                    run_dir=run_dir,
+                    components=metrics_components,
+                    zip_prefix="truvari_metrics_example_exports"
+                )
 
-            download_card = deps["make_zip_download_card"](
-                tool_name="metrics",
-                run_dir=run_dir,
-                zip_path=zip_path,
-                saved_files=saved_files
-            )
+                download_card = deps["make_zip_download_card"](
+                    tool_name="metrics",
+                    run_dir=run_dir,
+                    zip_path=zip_path,
+                    saved_files=saved_files
+                )
+                children.append(download_card)
 
             return (
                 html.Div("", style={"color": "green"}),
-                html.Div([metrics_components]),
-                html.Div()
+                html.Div(children),
+                html.Div(),
+                html.Div(),
             )
 
         if selected_source == "evalsvcallers":
             src = ex_root / "metrics" / "converted_Manta.eval.txt"
 
             if not src.exists():
-                return _missing_file_box(src), dash.no_update, dash.no_update
+                return _missing_file_box(src), dash.no_update, dash.no_update, dash.no_update
 
             contents = _file_to_upload_contents(src)
             _copy_to_inputs(src, run_dir)
@@ -517,26 +577,65 @@ def register_example_workflows(app, deps):
             pivot_ref, df_long, df_block = deps["parse_evalsvcallers_file"](contents)
             metrics_components = deps["generate_evalsvcallers_visuals"](pivot_ref, df_long, df_block)
 
-            zip_path, saved_files = deps["create_run_export_package"](
-                run_dir=run_dir,
-                components=metrics_components,
-                zip_prefix="evalsvcallers_metrics_example_exports"
-            )
+            children = [metrics_components]
+            if EXAMPLE_CREATE_EXPORTS:
+                zip_path, saved_files = deps["create_run_export_package"](
+                    run_dir=run_dir,
+                    components=metrics_components,
+                    zip_prefix="evalsvcallers_metrics_example_exports"
+                )
 
-            download_card = deps["make_zip_download_card"](
-                tool_name="metrics",
-                run_dir=run_dir,
-                zip_path=zip_path,
-                saved_files=saved_files
-            )
+                download_card = deps["make_zip_download_card"](
+                    tool_name="metrics",
+                    run_dir=run_dir,
+                    zip_path=zip_path,
+                    saved_files=saved_files
+                )
+                children.append(download_card)
 
             return (
                 html.Div("", style={"color": "green"}),
                 html.Div(),
-                html.Div([metrics_components])
+                html.Div(children),
+                html.Div(),
             )
 
-        return html.Div(), html.Div(), html.Div()
+        if selected_source == "svbenchmark":
+            src = _svbenchmark_example_dir(deps) / "svbenchmark.report"
+
+            if not src.exists():
+                return _missing_file_box(src), dash.no_update, dash.no_update, dash.no_update
+
+            contents = _file_to_upload_contents(src)
+            _copy_to_inputs(src, run_dir)
+
+            df = deps["parse_svbenchmark_file"](contents)
+            metrics_components = deps["generate_svbenchmark_visuals"](df)
+
+            children = [metrics_components]
+            if EXAMPLE_CREATE_EXPORTS:
+                zip_path, saved_files = deps["create_run_export_package"](
+                    run_dir=run_dir,
+                    components=metrics_components,
+                    zip_prefix="svbenchmark_metrics_example_exports"
+                )
+
+                download_card = deps["make_zip_download_card"](
+                    tool_name="metrics",
+                    run_dir=run_dir,
+                    zip_path=zip_path,
+                    saved_files=saved_files
+                )
+                children.append(download_card)
+
+            return (
+                html.Div("", style={"color": "green"}),
+                html.Div(),
+                html.Div(),
+                html.Div(children),
+            )
+
+        return html.Div(), html.Div(), html.Div(), html.Div()
 
     # ============================================================
     # 4) COMPARISON TAB — TRUVARI EXAMPLE WORKFLOW
@@ -553,6 +652,7 @@ def register_example_workflows(app, deps):
         Output("truvari-output-list", "children", allow_duplicate=True),
         Output("truvari-metrics-preview", "children", allow_duplicate=True),
         Output("truvari-visual-output", "children", allow_duplicate=True),
+        Output("truvari-paths-store", "data", allow_duplicate=True),
         Input("run-comparison-example", "n_clicks"),
         State("comparison-type", "value"),
         prevent_initial_call=True
@@ -602,10 +702,10 @@ def register_example_workflows(app, deps):
                     "tp-comp.vcf.gz, fp.vcf.gz, fn.vcf.gz)."
                 )
             ], style={"color": "red"})
-            return err, html.Ul([]), html.Div(), html.Div()
+            return err, html.Ul([]), html.Div(), html.Div(), None
 
         run_dir = _make_run_dir(
-            Path(deps["APP_ROOT"]) / "uploaded_files" / "truvari_output",
+            deps["TRUVARI_OUTPUT_DIR"],
             "example_truvari_run"
         )
         output_dir = run_dir / "truvari_output"
@@ -909,29 +1009,35 @@ def register_example_workflows(app, deps):
                 # Çok nadir bir durumda MultiIndex düşerse
                 nice_cols = pivot.columns.astype(str).tolist()
             
-            clustergram_fig = Clustergram(
-                data=pivot.values,
-                row_labels=pivot.index.tolist(),     # chr1..chrY
-                column_labels=nice_cols,             # "TP-BASE:DEL", "TP-COMP:DEL", ...
-                color_map="RdBu",
-                height=800,
-                width=1000,
-                display_ratio=[0.85, 0.15],
-                # hidden_labels=[],
-                color_threshold={"row": 0.5, "col": 0.5}
-            )
-            
-            # --- Tüm x/y eksenlerinde tick label'ları aç ---
-            layout_dict = clustergram_fig.layout.to_plotly_json()
-            axis_updates = {}
-            for key in layout_dict.keys():
-                if str(key).startswith("xaxis") or str(key).startswith("yaxis"):
-                    axis_updates[key] = dict(showticklabels=True)
-            
-            clustergram_fig.update_layout(
-                **axis_updates,
-                margin=dict(l=110, r=60, t=50, b=110)  # etiketlere alan
-            )
+            if pivot.shape[0] >= 2 and pivot.shape[1] >= 2:
+                clustergram_fig = Clustergram(
+                    data=pivot.values,
+                    row_labels=pivot.index.tolist(),     # chr1..chrY
+                    column_labels=nice_cols,             # "TP-BASE:DEL", "TP-COMP:DEL", ...
+                    color_map="RdBu",
+                    height=800,
+                    width=1000,
+                    display_ratio=[0.85, 0.15],
+                    # hidden_labels=[],
+                    color_threshold={"row": 0.5, "col": 0.5}
+                )
+
+                # --- Tüm x/y eksenlerinde tick label'ları aç ---
+                layout_dict = clustergram_fig.layout.to_plotly_json()
+                axis_updates = {}
+                for key in layout_dict.keys():
+                    if str(key).startswith("xaxis") or str(key).startswith("yaxis"):
+                        axis_updates[key] = dict(showticklabels=True)
+
+                clustergram_fig.update_layout(
+                    **axis_updates,
+                    margin=dict(l=110, r=60, t=50, b=110)  # etiketlere alan
+                )
+                clustergram_block = dcc.Graph(figure=clustergram_fig)
+            else:
+                clustergram_block = html.Div(
+                    "⚠️ Clustergram skipped: requires at least 2 chromosomes and 2 (Source:SVTYPE) columns."
+                )
             
         # ------------------ CIRCOS (TP-BASE & TP-COMP) ENTEGRASYONU --------------------
             # TP-BASE / TP-COMP VCF yollarını 'pairs'ten çek
@@ -1220,7 +1326,7 @@ def register_example_workflows(app, deps):
             return html.Div([
                 html.H4(f"{title} — Advanced Graphs", style={'marginTop': '15px'}),
                 dcc.Graph(figure=sankey_fig),
-                dcc.Graph(figure=clustergram_fig),
+                clustergram_block,
                 circos_div,  # Circos block
                 html.H4("Manhattan Visualization"),
                 get_manhattan_controls("tru-manhattan-slider", "tru-manhattan-selector", prefix="tru-"),
@@ -1286,7 +1392,7 @@ def register_example_workflows(app, deps):
                     )
                 ])
         # Dosya listesi istenmiyor -> boş
-        return status_div, html.Ul([]), metrics_preview, visuals_block
+        return status_div, html.Ul([]), metrics_preview, visuals_block, tru_paths
 
     # ============================================================
     # 5) COMPARISON TAB — EVALSVCALLERS EXAMPLE WORKFLOW
@@ -1322,8 +1428,8 @@ def register_example_workflows(app, deps):
         vcf_to_circos_json              = deps["vcf_to_circos_json"]
         parse_evalsvcallers_file        = deps["parse_evalsvcallers_file"]
         generate_evalsvcallers_visuals  = deps["generate_evalsvcallers_visuals"]
-    #    create_run_export_package       = deps["create_run_export_package"]
-    #    make_zip_download_card          = deps["make_zip_download_card"]
+        create_run_export_package       = deps["create_run_export_package"]
+        make_zip_download_card          = deps["make_zip_download_card"]
         get_manhattan_controls          = deps["get_manhattan_controls"]
 
         # ------ Stage bundled example files into the eval upload cache ------
@@ -1340,29 +1446,10 @@ def register_example_workflows(app, deps):
             ], style={"color": "red"})
             return err, dash.no_update, dash.no_update, dash.no_update
 
-        try:
-            from layouts.evalsvcallers_functions import EVAL_UPLOAD_CACHE_DIR
-        except Exception:
-            EVAL_UPLOAD_CACHE_DIR = None
-
-        if not EVAL_UPLOAD_CACHE_DIR:
-            err = html.Div(
-                "❌ Could not access EvalSVcallers upload cache directory.",
-                style={"color": "red"}
-            )
-            return err, dash.no_update, dash.no_update, dash.no_update
-
-        os.makedirs(EVAL_UPLOAD_CACHE_DIR, exist_ok=True)
-        staged_input = Path(EVAL_UPLOAD_CACHE_DIR) / input_vcf.name
-        shutil.copy2(input_vcf, staged_input)
-        staged_ref = Path(EVAL_UPLOAD_CACHE_DIR) / "reference.vcf"
-        shutil.copy2(truthset_vcf, staged_ref)
-        uploaded_filename = input_vcf.name
-
         # ------ 1) CONVERSION ------
         try:
             conv_result, converted_file, timestamp = deps["run_eval_conversion"](
-                "Manta", uploaded_filename
+                "Manta", str(input_vcf)
             )
         except Exception as e:
             err = html.Div(
@@ -1389,7 +1476,8 @@ def register_example_workflows(app, deps):
                 timestamp,
                 None, None, None, None, None, None, None,
                 None, None, None, None, None, None,
-                None, None, None, None, None, None, None, None, None
+                None, None, None, None, None, None, None, None, None,
+                custom_ref_path=str(truthset_vcf),
             )
         except Exception as e:
             err = html.Div([
@@ -1441,7 +1529,9 @@ def register_example_workflows(app, deps):
             with open(json_path, "r") as f:
                 circos_data = json.load(f)
             svtype_colors = {track["name"]: track.get("color", "#95a5a6") for track in circos_data.get("tracks", [])}
-            circos_html = plot_circos("histogram", unique_svtypes, circos_data, svtype_colors)
+            circos_html = plot_circos(
+                "histogram", unique_svtypes, circos_data, svtype_colors, component_id="eval-circos-plot"
+            )
     
             try:
                 all_svtypes = df["SVTYPE"].dropna().unique().tolist()
@@ -1571,4 +1661,79 @@ def register_example_workflows(app, deps):
                 status_html if status_html else html.Div()
             ], style={"color": "red"})
             return err_block, tp_fp_path, metrics_path, html.Div()
+
+    # ============================================================
+    # 6) COMPARISON TAB — SVBENCHMARK EXAMPLE WORKFLOW
+    # ============================================================
+    @app.callback(
+        Output("svb-status", "children", allow_duplicate=True),
+        Output("svbenchmark-output-list", "children", allow_duplicate=True),
+        Output("svbenchmark-metrics-preview", "children", allow_duplicate=True),
+        Output("svbenchmark-visual-output", "children", allow_duplicate=True),
+        Output("svbenchmark-paths-store", "data", allow_duplicate=True),
+        Input("run-comparison-example", "n_clicks"),
+        State("comparison-type", "value"),
+        prevent_initial_call=True
+    )
+    def run_svbenchmark_example(n_clicks, selected_tool):
+        if not n_clicks:
+            raise dash.exceptions.PreventUpdate
+        if selected_tool != "svbenchmark":
+            raise dash.exceptions.PreventUpdate
+
+        precomp_dir = _svbenchmark_example_dir(deps)
+
+        required = {
+            "report": precomp_dir / "svbenchmark.report",
+            "fp": precomp_dir / "svbenchmark.falsepositives.vcf.gz",
+            "fn": precomp_dir / "svbenchmark.falsenegatives.vcf.gz",
+            "dtp": precomp_dir / "derived_dtp.vcf.gz",
+            "ptp": precomp_dir / "derived_ptp.vcf.gz",
+            "distances": precomp_dir / "svbenchmark.distances.gz",
+            "manifest": precomp_dir / "manifest.json",
+        }
+
+        missing = [str(p) for p in required.values() if not p.exists()]
+        if missing:
+            err = html.Div([
+                html.Div("❌ SVbenchmark example output files not found:"),
+                html.Ul([html.Li(m) for m in missing]),
+            ], style={"color": "red"})
+            return err, html.Ul([]), html.Div(), html.Div(), None
+
+        try:
+            manifest = _load_svbenchmark_example_manifest(required["manifest"])
+        except (OSError, ValueError):
+            error = html.Div("❌ SVbenchmark example metadata is missing or invalid.", style={"color": "red"})
+            return error, html.Ul([]), html.Div(), html.Div(), None
+
+        svb_out_root = deps.get(
+            "SVBENCHMARK_OUTPUT_DIR",
+            str(Path(deps["APP_ROOT"]) / "uploaded_files" / "svbenchmark_output"),
+        )
+        run_dir = _make_run_dir(svb_out_root, "example_svbenchmark_run")
+        output_dir = run_dir / "svbenchmark_output"
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        svb_paths = {"run_dir": str(run_dir)}
+        for key, src in required.items():
+            dst = output_dir / src.name
+            shutil.copy2(src, dst)
+            svb_paths[key] = str(dst.resolve())
+        svb_paths["params"] = manifest["parameters"]
+        svb_paths["contig_lengths"] = manifest["contig_lengths"]
+
+        status_div = html.Div(
+            "✅ SVbenchmark example workflow loaded for HG002 across the full benchmark BED (SVanalyzer v0.36).",
+            style={"color": "green"},
+        )
+
+        try:
+            metrics_preview, visuals_block = deps["build_svbenchmark_comparison_outputs"](
+                svb_paths, create_exports=EXAMPLE_CREATE_EXPORTS
+            )
+            return status_div, html.Ul([]), metrics_preview, visuals_block, svb_paths
+        except Exception as e:
+            err_div = html.Div(f"❌ SVbenchmark example render error: {e}", style={"color": "red"})
+            return status_div, html.Ul([]), err_div, html.Div(), svb_paths
 

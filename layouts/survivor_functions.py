@@ -2,16 +2,20 @@ import os
 import subprocess
 import base64
 import datetime
+import uuid
 import pandas as pd
 from dash import html, dash_table
 import time
-# Define paths
-UPLOAD_DIRECTORY = "./uploaded_files/"
+# Define paths anchored to repository root
+from layouts.workspace_storage import DATA_ROOT, session_path
+
+APP_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+UPLOAD_DIRECTORY = str(DATA_ROOT)
 SURVIVOR_OUTPUT_DIR = os.path.join(UPLOAD_DIRECTORY, "survivor_output")
 SURVIVOR_UPLOAD_CACHE_DIR = os.path.join(SURVIVOR_OUTPUT_DIR, "upload_cache")
 
-os.makedirs(SURVIVOR_OUTPUT_DIR, exist_ok=True)
-os.makedirs(SURVIVOR_UPLOAD_CACHE_DIR, exist_ok=True)
+os.makedirs(session_path(SURVIVOR_OUTPUT_DIR), exist_ok=True)
+os.makedirs(session_path(SURVIVOR_UPLOAD_CACHE_DIR), exist_ok=True)
 
 def _decode_upload_content(content):
     content_type, content_string = content.split(",", 1)
@@ -33,7 +37,7 @@ def save_file(name, content):
     Save uploaded SURVIVOR input files into temporary upload cache.
     Files are copied into run-specific inputs/ folder during merge.
     """
-    os.makedirs(SURVIVOR_UPLOAD_CACHE_DIR, exist_ok=True)
+    os.makedirs(session_path(SURVIVOR_UPLOAD_CACHE_DIR), exist_ok=True)
 
     if not name or not content:
         raise ValueError("Uploaded file name or content is missing.")
@@ -41,15 +45,11 @@ def save_file(name, content):
     data = _decode_upload_content(content)
 
     base = os.path.basename(name)
-    root, ext = os.path.splitext(base)
+    if base in ("", ".", ".."):
+        raise ValueError("Invalid uploaded file name.")
 
-    save_path = os.path.abspath(os.path.join(SURVIVOR_UPLOAD_CACHE_DIR, base))
-
-    if os.path.exists(save_path):
-        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        save_path = os.path.abspath(
-            os.path.join(SURVIVOR_UPLOAD_CACHE_DIR, f"{root}_{stamp}{ext}")
-        )
+    uid = uuid.uuid4().hex[:8]
+    save_path = os.path.abspath(os.path.join(session_path(SURVIVOR_UPLOAD_CACHE_DIR), f"{uid}_{base}"))
 
     with open(save_path, "wb") as fp:
         fp.write(data)
@@ -132,16 +132,17 @@ def run_survivor_merge(params, vcf_files):
     Output is written to:
         survivor_output/run_YYYYMMDD_HHMMSS/survivor_output/
     """
-    os.makedirs(SURVIVOR_OUTPUT_DIR, exist_ok=True)
+    os.makedirs(session_path(SURVIVOR_OUTPUT_DIR), exist_ok=True)
 
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_id = f"run_{timestamp}_{uuid.uuid4().hex[:6]}"
 
-    run_dir = os.path.abspath(os.path.join(SURVIVOR_OUTPUT_DIR, f"run_{timestamp}"))
+    run_dir = os.path.abspath(os.path.join(session_path(SURVIVOR_OUTPUT_DIR), run_id))
     inputs_dir = os.path.join(run_dir, "inputs")
     output_dir = os.path.join(run_dir, "survivor_output")
 
-    os.makedirs(inputs_dir, exist_ok=True)
-    os.makedirs(output_dir, exist_ok=True)
+    os.makedirs(inputs_dir, exist_ok=False)
+    os.makedirs(output_dir, exist_ok=False)
 
     log_file = os.path.join(run_dir, "survivor_run.log")
 
@@ -194,7 +195,7 @@ def run_survivor_merge(params, vcf_files):
     merged_filename = f"merged_{timestamp}_output.vcf"
     merged_file_path = os.path.abspath(os.path.join(output_dir, merged_filename))
 
-    survivor_executable = os.path.abspath("./SURVIVOR/Debug/SURVIVOR")
+    survivor_executable = os.path.abspath(os.path.join(APP_ROOT, "SURVIVOR", "Debug", "SURVIVOR"))
 
     if not os.access(survivor_executable, os.X_OK):
         try:
@@ -228,7 +229,8 @@ def run_survivor_merge(params, vcf_files):
                 check=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                text=True
+                text=True,
+                timeout=600,
             )
 
             log.write(result.stdout)

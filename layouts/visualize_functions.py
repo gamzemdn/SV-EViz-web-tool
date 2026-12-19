@@ -35,10 +35,13 @@ import re
 import gzip
 import numpy as np
 from dash_bio import Clustergram
-# Directories
-UPLOAD_DIRECTORY = "./uploaded_files/"
+# Directories anchored to repository root
+from layouts.workspace_storage import DATA_ROOT, session_path
+
+APP_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+UPLOAD_DIRECTORY = str(DATA_ROOT)
 VISUALIZATION_OUTPUT_DIR = os.path.join(UPLOAD_DIRECTORY, "visualization_output")
-os.makedirs(VISUALIZATION_OUTPUT_DIR, exist_ok=True)
+os.makedirs(session_path(VISUALIZATION_OUTPUT_DIR), exist_ok=True)
 svtypes = ['DEL', 'DUP', 'INS', 'INV', 'BND', 'CNV']  # or whatever types you have
 base_colors = px.colors.qualitative.Vivid.copy()  # or px.colors.qualitative.Bold
 # Optionally remove yellowish tone (like '#FECB52')
@@ -108,8 +111,13 @@ def read_table_maybe_gzip(file_path, **kwargs):
     )
 # ---- File Saving ----
 def save_file(name, content):
+    import uuid
+    os.makedirs(session_path(VISUALIZATION_OUTPUT_DIR), exist_ok=True)
+    safe_name = os.path.basename(str(name or ""))
+    if safe_name in ("", ".", ".."):
+        raise ValueError("Invalid uploaded file name.")
     data = content.encode("utf8").split(b";base64,")[1]
-    file_path = os.path.join(VISUALIZATION_OUTPUT_DIR, name)
+    file_path = os.path.abspath(os.path.join(session_path(VISUALIZATION_OUTPUT_DIR), f"{uuid.uuid4().hex[:8]}_{safe_name}"))
     with open(file_path, "wb") as fp:
         fp.write(base64.b64decode(data))
     return file_path
@@ -125,6 +133,80 @@ def parse_uploaded_vcf(contents, filename, date):
     f"{filename} (Uploaded at {datetime.datetime.fromtimestamp(date)})",
     style={'fontFamily': '"Times New Roman", Times, serif', 'marginRight': '20px'}
 ), file_path
+
+def _normalize_svbenchmark_df(file_path):
+    """Load plain/gzipped, headered/headerless SVbenchmark VCF and backfill SVTYPE/SVLEN."""
+    rows = []
+    with open_text_maybe_gzip(file_path) as f:
+        for line in f:
+            if line.startswith("#") or not line.strip():
+                continue
+            parts = line.rstrip("\r\n").split("\t")
+            if len(parts) < 8:
+                continue
+            chrom = parts[0].strip()
+            if chrom.startswith("chr"):
+                chrom = chrom[3:]
+            pos_str = parts[1].strip()
+            ref = parts[3].strip()
+            alt = parts[4].strip()
+            qual = parts[5].strip()
+            flt = parts[6].strip()
+            info_str = parts[7].strip()
+
+            m_type = re.search(r"(?:^|;)SVTYPE=([^;]+)", info_str)
+            if m_type:
+                svtype = m_type.group(1).strip().upper()
+            elif alt.startswith("<") and alt.endswith(">"):
+                svtype = alt[1:-1].split(":", 1)[0].strip().upper()
+            elif "[" in alt or "]" in alt:
+                svtype = "BND"
+            elif re.fullmatch(r"[ATGCNatgcn]+", ref) and re.fullmatch(r"[ATGCNatgcn]+", alt):
+                svtype = "DEL" if len(ref) > len(alt) else ("INS" if len(alt) > len(ref) else "SNV")
+            else:
+                svtype = "UNK"
+
+            svlen = None
+            m_len = re.search(r"(?:^|;)SVLEN=([-?\d,]+)", info_str)
+            if m_len and m_len.group(1).split(",")[0].lstrip("-").isdigit():
+                svlen = int(m_len.group(1).split(",")[0])
+            else:
+                m_end = re.search(r"(?:^|;)END=(\d+)", info_str)
+                try:
+                    pos_int = int(pos_str)
+                except ValueError:
+                    pos_int = None
+                if m_end and pos_int is not None:
+                    diff = abs(int(m_end.group(1)) - pos_int)
+                    svlen = -diff if svtype == "DEL" else diff
+                elif re.fullmatch(r"[ATGCNatgcn]+", ref) and re.fullmatch(r"[ATGCNatgcn]+", alt):
+                    svlen = len(alt) - len(ref)
+
+            if not m_type:
+                info_str = f"{info_str};SVTYPE={svtype}" if info_str and info_str != "." else f"SVTYPE={svtype}"
+            if not re.search(r"(?:^|;)SVLEN=(?:[^;]+)", info_str) and svlen is not None:
+                info_str = f"{info_str};SVLEN={svlen}"
+
+            rows.append({
+                "CHROM": chrom,
+                "POS": pos_str,
+                "SVTYPE": svtype,
+                "col4": ref,
+                "col5": alt,
+                "QUAL": qual,
+                "FILTER": flt,
+                "INFO": info_str,
+                "SVLEN": svlen,
+            })
+
+    if not rows:
+        return pd.DataFrame(columns=["CHROM", "POS", "SVTYPE", "col4", "col5", "QUAL", "FILTER", "INFO", "SVLEN"])
+    df = pd.DataFrame(rows)
+    df["POS"] = pd.to_numeric(df["POS"], errors="coerce")
+    df["QUAL"] = pd.to_numeric(df["QUAL"], errors="coerce")
+    df["SVLEN"] = pd.to_numeric(df["SVLEN"], errors="coerce")
+    return df
+
 
 # ---- Data Extraction ----
 def extract_variant_types(file_path, source_type):
@@ -157,7 +239,7 @@ def extract_variant_types(file_path, source_type):
             svtypes = df["SVTYPE"].dropna().unique().tolist()
 
         elif source_type == 'evalsvcallers':
-            df = read_table_maybe_gzip(file_path, sep="\t", header=None)
+            df = read_table_maybe_gzip(file_path, sep="\t", comment="#", header=None)
             tf_chrom = df[0].astype(str).str.strip().str.split(" ", expand=True)
             df.insert(0, "TF", tf_chrom[0])
             df.insert(1, "CHROM", tf_chrom[1])
@@ -167,6 +249,12 @@ def extract_variant_types(file_path, source_type):
             df["CHROM"] = df["CHROM"].astype(str).str.replace("^chr", "", regex=True)
             svtypes = df["SVTYPE"].dropna().unique().tolist()
             df = df.drop(columns=["TF"])
+
+        elif source_type == 'svbenchmark':
+            df = _normalize_svbenchmark_df(file_path)
+            if df.empty:
+                return [], ""
+            svtypes = df["SVTYPE"].dropna().unique().tolist()
         else:
             return [], ""
 
@@ -179,10 +267,22 @@ def extract_variant_types(file_path, source_type):
         return [], ""
 
 # ---- Plotting ----
-def plot_vcf_data(df):
+def sort_chromosomes(values):
+    """Sort primary chromosomes first and retain other contigs."""
+    def key(chrom):
+        bare = chrom.removeprefix("chr")
+        if bare.isdigit():
+            return (0, int(bare), chrom)
+        if bare in ("X", "Y", "M", "MT"):
+            return (1, ("X", "Y", "M", "MT").index(bare), chrom)
+        return (2, 0, chrom)
+    return sorted({str(value) for value in values if pd.notna(value)}, key=key)
+
+
+def plot_vcf_data(df, *, all_chromosomes=False):
     figures = []
     if "INFO" in df.columns:
-        df["SVTYPE"] = df["INFO"].str.extract(r'SVTYPE=([^;]+)')
+        df["SVTYPE"] = df["INFO"].astype(str).str.extract(r'(?:^|;)SVTYPE=([^;]+)')
         if df["SVTYPE"].notna().any():
             sv_counts = df["SVTYPE"].value_counts().reset_index()
             sv_counts.columns = ["Variant Type", "Count"]
@@ -231,8 +331,11 @@ def plot_vcf_data(df):
             .str.replace("^chr", "", regex=True)
         )
     
-        chrom_df = chrom_df[chrom_df["Chromosome"].isin(valid_chroms)].copy()
+        if not all_chromosomes:
+            chrom_df = chrom_df[chrom_df["Chromosome"].isin(valid_chroms)].copy()
         chrom_df["Chromosome"] = "chr" + chrom_df["Chromosome"]
+        if all_chromosomes:
+            chrom_order = sort_chromosomes(chrom_df["Chromosome"])
     
         chrom_counts = (
             chrom_df["Chromosome"]
@@ -340,14 +443,25 @@ def vcf_to_circos_json(vcf_file_path, output_json_path, source_type, bin_size=10
             reads = 0
             gt = ""
 
-            if source_type in ["caller", "survivor"]:
+            if source_type in ["caller", "survivor", "svbenchmark"]:
                 info_field = parts[7]
                 info = {}
                 for kv in info_field.split(";"):
                     if "=" in kv:
                         k, v = kv.split("=", 1)
                         info[k] = v
-                svtype = info.get("SVTYPE", "UNK").strip().upper()
+                svtype = info.get("SVTYPE", "").strip().upper()
+                if not svtype and source_type == "svbenchmark":
+                    alt_s = parts[4].strip().upper()
+                    ref_s = parts[3].strip()
+                    if alt_s.startswith("<") and alt_s.endswith(">"):
+                        svtype = alt_s[1:-1].split(":", 1)[0]
+                    elif "[" in alt_s or "]" in alt_s:
+                        svtype = "BND"
+                    elif re.fullmatch(r"[ATGCNatgcn]+", ref_s) and re.fullmatch(r"[ATGCNatgcn]+", alt_s):
+                        svtype = "DEL" if len(ref_s) > len(alt_s) else ("INS" if len(alt_s) > len(ref_s) else "SNV")
+                if not svtype:
+                    svtype = "UNK"
                 if svtype == "BND":
                     continue
 
@@ -357,13 +471,15 @@ def vcf_to_circos_json(vcf_file_path, output_json_path, source_type, bin_size=10
                     qual = 0
                     
                 end_str = info.get("END", "")
-                svlen_str = info.get("SVLEN", "")
+                svlen_str = info.get("SVLEN", "").split(",")[0]
 
                 if svlen_str:
                     try:
                         svlen = abs(int(svlen_str))
                     except:
                         svlen = None
+                elif source_type == "svbenchmark" and re.fullmatch(r"[ATGCNatgcn]+", parts[3].strip()) and re.fullmatch(r"[ATGCNatgcn]+", parts[4].strip()):
+                    svlen = abs(len(parts[4].strip()) - len(parts[3].strip()))
 
                 if end_str:
                     try:
@@ -383,8 +499,17 @@ def vcf_to_circos_json(vcf_file_path, output_json_path, source_type, bin_size=10
                     if svtype == "BND":
                         continue
 
-                    end = int(parts[3]) if parts[3].isdigit() else None
-                    svlen = abs(int(parts[4])) if parts[4].lstrip("-").isdigit() else None
+                    info_field = parts[7]
+                    info = {}
+                    for kv in info_field.split(";"):
+                        if "=" in kv:
+                            k, v = kv.split("=", 1)
+                            info[k] = v
+
+                    end_str = info.get("END", "")
+                    svlen_str = info.get("SVLEN", "").split(",")[0]
+                    end = int(end_str) if end_str.isdigit() else None
+                    svlen = abs(int(svlen_str)) if svlen_str.lstrip("-").isdigit() else None
                     try:
                         qual = int(float(parts[5])) if parts[5].replace('.', '', 1).isdigit() else 0
                     except:
@@ -450,7 +575,7 @@ def vcf_to_circos_json(vcf_file_path, output_json_path, source_type, bin_size=10
             {
                 "block_id": chrom,
                 "start": start,
-                "end": start + bin_size,
+                "end": min(start + bin_size, chromosome_lengths.get(chrom, start + bin_size)),
                 "value": count
             }
             for (chrom, start), count in bins.items() if count > 0
@@ -475,13 +600,18 @@ def vcf_to_circos_json(vcf_file_path, output_json_path, source_type, bin_size=10
     with open(output_json_path, "w") as f:
         json.dump(circos_json, f, indent=2)
 
-def plot_sankey(df):
+def plot_sankey(df, *, all_chromosomes=False):
  
     df["CHROM"] = df["CHROM"].astype(str).str.replace("^chr", "", regex=True)
     chrom_svtype_counts = df.groupby(["CHROM", "SVTYPE"]).size().reset_index(name="count")
 
     chrom_order = [str(i) for i in range(1, 23)] + ["X", "Y"]
-    chrom_svtype_counts = chrom_svtype_counts[chrom_svtype_counts["CHROM"].isin(chrom_order)]
+    if all_chromosomes:
+        chrom_order = sort_chromosomes(chrom_svtype_counts["CHROM"])
+    else:
+        chrom_svtype_counts = chrom_svtype_counts[chrom_svtype_counts["CHROM"].isin(chrom_order)]
+    if chrom_svtype_counts.empty:
+        return html.Div("⚠️ No chromosome records available for Sankey plot.")
     chrom_svtype_counts["Chromosome_Sort"] = chrom_svtype_counts["CHROM"].apply(lambda v: chrom_order.index(v))
     chrom_svtype_counts = chrom_svtype_counts.sort_values("Chromosome_Sort")
     chrom_svtype_counts["CHROM"] = "chr" + chrom_svtype_counts["CHROM"].astype(str)
@@ -545,40 +675,54 @@ def plot_sankey(df):
         )
         
     ])
-def plot_clustergram(df, selected_chroms=None):
+def plot_clustergram(df, selected_chroms=None, *, selected_svtype=None, all_chromosomes=False):
     # ✅ Always re-extract SVTYPE from INFO
-    df["SVTYPE"] = df["INFO"].str.extract(r"SVTYPE=([^;]+)")
+    df = df.copy()
+    df["SVTYPE"] = df["INFO"].astype(str).str.extract(r"(?:^|;)SVTYPE=([^;]+)")
     df = df[df["SVTYPE"].notnull()]
-    df = df[df["SVTYPE"] != "BND"]
+    df["CHROM"] = df["CHROM"].astype(str).str.strip().str.replace("^chr", "", regex=True)
+    if not all_chromosomes:
+        df = df[df["SVTYPE"] != "BND"]
+        df = df[df["CHROM"].isin([str(i) for i in range(1, 23)] + ["X", "Y"])]
+    df["CHROM"] = "chr" + df["CHROM"]
 
-    # ✅ Normalize CHROM
-    df["CHROM"] = df["CHROM"].astype(str).str.strip()
-    valid_chroms = [str(i) for i in range(1, 23)] + ["X", "Y"]
-    df["CHROM"] = df["CHROM"].apply(
-        lambda x: f"chr{x}" if not x.startswith("chr") and x in valid_chroms
-        else x if x.startswith("chr") and x[3:] in valid_chroms
-        else None
-    )
-    df = df.dropna(subset=["CHROM", "SVTYPE"])
-
-    # ✅ Pivot only on valid CHROM–SVTYPE
     pivot_df = df.groupby(["CHROM", "SVTYPE"]).size().unstack(fill_value=0)
-    chrom_order = [f"chr{i}" for i in range(1, 23)] + ["chrX", "chrY"]
-    pivot_df = pivot_df.reindex(chrom_order).dropna(how="all")
+    chrom_order = sort_chromosomes(pivot_df.index)
+    pivot_df = pivot_df.reindex(chrom_order)
 
     if pivot_df.empty:
         return html.Div("⚠️ No data available for Clustergram.")
 
     if selected_chroms is None:
         selected_chroms = [c for c in chrom_order if c in pivot_df.index]
+    else:
+        selected_chroms = [c for c in selected_chroms if c in pivot_df.index]
+    if not selected_chroms:
+        return html.Div("⚠️ No selected chromosomes available for Clustergram.")
     pivot_df = pivot_df.loc[selected_chroms]
 
-    # ✅ Remove any zero-only rows or cols
-    pivot_df = pivot_df.loc[(pivot_df != 0).any(axis=1)]
-    pivot_df = pivot_df.loc[:, (pivot_df != 0).any(axis=0)]
+    if selected_svtype and selected_svtype != "ALL":
+        if selected_svtype not in pivot_df.columns:
+            return html.Div(f"⚠️ No {selected_svtype} variants available for Clustergram.")
+        pivot_df = pivot_df[[selected_svtype]]
+    else:
+        pivot_df = pivot_df.loc[(pivot_df != 0).any(axis=1), (pivot_df != 0).any(axis=0)]
 
-    if pivot_df.shape[0] < 2 or pivot_df.shape[1] < 2:
-        return html.Div("⚠️ Not enough informative data to generate Clustergram.")
+    if pivot_df.empty:
+        return html.Div("⚠️ No data available for Clustergram.")
+    if 1 in pivot_df.shape:
+        # A single row or column has no dendrogram on that axis.
+        fig = go.Figure(go.Heatmap(
+            x=pivot_df.columns.tolist(), y=pivot_df.index.tolist(), z=pivot_df.values,
+            colorscale="Blues", zmin=0, colorbar=dict(title="Variant count"),
+            hovertemplate="%{y} · %{x}<br>%{z:,} variants<extra></extra>",
+        ))
+        fig.update_layout(
+            title="Clustergram Variant Counts", template="plotly_white",
+            height=max(320, min(800, 180 + 24 * len(pivot_df))),
+            xaxis_title="SV type", yaxis=dict(title="Chromosome", autorange="reversed"),
+        )
+        return dcc.Graph(id="clustergram-visualization-figure", figure=fig)
 
     # 1) Figure'ı üret
     fig = Clustergram(
@@ -612,7 +756,7 @@ def plot_clustergram(df, selected_chroms=None):
         figure=fig
     )
     
-def plot_manhattan(df, selected_svtypes, threshold):
+def plot_manhattan(df, selected_svtypes, threshold, *, scaled_qual_label=False):
     import numpy as np
     import pandas as pd
     import plotly.graph_objects as go
@@ -620,6 +764,13 @@ def plot_manhattan(df, selected_svtypes, threshold):
     import re
 
     highlight_df_list = []
+    score_label = "Scaled QUAL (QUAL / 200)" if scaled_qual_label else "-log10(P)"
+    axis_label = score_label if scaled_qual_label else "-log10(P) estimated from QUAL"
+    score_note = (
+        "ℹ️ The Manhattan score is QUAL divided by 200."
+        if scaled_qual_label
+        else "ℹ️ QUAL-based Manhattan score is calculated as QUAL / 200, equivalent to −log10(P) where P = 10^(−QUAL / 200)."
+    )
 
     df = df.copy()
 
@@ -635,8 +786,8 @@ def plot_manhattan(df, selected_svtypes, threshold):
     # ✅ Normalize CHROM and map only valid chromosomes
     df["CHROM"] = df["CHROM"].astype(str).str.strip().str.replace("^chr", "", regex=True)
 
-    valid_chr_map = {str(i): i for i in range(1, 23)}
-    valid_chr_map.update({"X": 23, "Y": 24})
+    chromosomes = sort_chromosomes(df["CHROM"]) if scaled_qual_label else [str(i) for i in range(1, 23)] + ["X", "Y"]
+    valid_chr_map = {chrom: index for index, chrom in enumerate(chromosomes)}
 
     df = df[df["CHROM"].isin(valid_chr_map.keys())].copy()
 
@@ -691,7 +842,8 @@ def plot_manhattan(df, selected_svtypes, threshold):
 
         midpoint = chr_df["cumulative_bp"].median()
         tick_positions.append(midpoint)
-        tick_labels.append(f"chr{chrom if chrom <= 22 else ('X' if chrom == 23 else 'Y')}")
+        chrom_label = f"chr{chromosomes[chrom]}"
+        tick_labels.append(chrom_label)
 
         for svtype in chr_df["SVTYPE"].unique():
             sv_df = chr_df[chr_df["SVTYPE"] == svtype].copy()
@@ -700,7 +852,7 @@ def plot_manhattan(df, selected_svtypes, threshold):
                 x=sv_df["cumulative_bp"],
                 y=sv_df["neglog10P"],
                 mode="markers",
-                name=f"chr{chrom}-{svtype}",
+                name=f"{chrom_label}-{svtype}",
                 marker=dict(
                     color=svtype_color_map.get(svtype, "#999999"),
                     size=4
@@ -712,7 +864,7 @@ def plot_manhattan(df, selected_svtypes, threshold):
                     "SVTYPE: %{customdata[2]}<br>"
                     "SVLEN: %{customdata[3]}<br>"
                     "QUAL: %{customdata[4]}<br>"
-                    "-log10(P): %{y}<extra></extra>"
+                    f"{score_label}: %{{y}}<extra></extra>"
                 )
             ))
 
@@ -751,7 +903,7 @@ def plot_manhattan(df, selected_svtypes, threshold):
             tickvals=tick_positions,
             ticktext=tick_labels
         ),
-        yaxis_title="-log10(P) estimated from QUAL",
+        yaxis_title=axis_label,
         height=600,
         margin=dict(t=50, l=60, r=30, b=60)
     )
@@ -779,7 +931,7 @@ def plot_manhattan(df, selected_svtypes, threshold):
 
     return html.Div([
         html.Div(
-            "ℹ️ QUAL-based Manhattan score is calculated as QUAL / 200, equivalent to −log10(P) where P = 10^(−QUAL / 200).",
+            score_note,
             style={
                 "color": "#555",
                 "fontWeight": "normal",
@@ -924,11 +1076,14 @@ def plot_manhattan_svlen(df, selected_svtypes, log10_threshold):
         id="svlen-based-manhattan-figure",
         figure=fig
     )
-def plot_circos(graph_type, selected_svtypes, circos_data, svtype_color_map):
-    if not circos_data:
+def plot_circos(graph_type, selected_svtypes, circos_data, svtype_color_map, component_id='circos-plot'):
+    if not circos_data or not circos_data.get("layout"):
         return html.Div("No Circos data available.")
 
+    selected_svtypes = selected_svtypes or []
     tracks = update_tracks(graph_type, selected_svtypes, circos_data, svtype_color_map)
+    if not tracks:
+        return html.Div("⚠️ Select at least one SVTYPE to render Circos tracks.")
  # 🔶 Create a color legend based on selected SVTYPEs
     legend = html.Div([
         html.Div([
@@ -948,7 +1103,7 @@ def plot_circos(graph_type, selected_svtypes, circos_data, svtype_color_map):
     return html.Div([
         legend,
         dashbio.Circos(
-        id='circos-plot',
+        id=component_id,
         layout=circos_data["layout"],
         selectEvent={"0": "hover"},
         tracks=tracks,
@@ -979,8 +1134,12 @@ def load_vcf_dataframe(file_path, source_type):
         if not file_path or not os.path.exists(file_path):
             return None
 
+        if source_type == 'svbenchmark':
+            df = _normalize_svbenchmark_df(file_path)
+            return None if df.empty else df
+
         if source_type == 'evalsvcallers':
-            df = read_table_maybe_gzip(file_path, sep="\t", header=None)
+            df = read_table_maybe_gzip(file_path, sep="\t", comment="#", header=None)
             # ✅ Step 1: Split TF + CHROM from column 0 if needed
             
             tf_chrom = df[0].astype(str).str.strip().str.split(" ", expand=True)
@@ -1048,4 +1207,4 @@ def update_tracks(graph_type, selected_svtypes, circos_data, svtype_color_map):
 
 # ---- File Download ----
 def serve_file_for_download(filename):
-    return flask.send_from_directory(VISUALIZATION_OUTPUT_DIR, filename, as_attachment=True)
+    return flask.send_from_directory(os.path.abspath(session_path(VISUALIZATION_OUTPUT_DIR)), filename, as_attachment=True)

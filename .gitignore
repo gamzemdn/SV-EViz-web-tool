@@ -8,9 +8,8 @@ __pycache__/
 uploaded_files/*
 !uploaded_files/.gitkeep
 !uploaded_files/univar.vcf
-!uploaded_files/example_downloads/
-!uploaded_files/example_downloads/**
 !uploaded_files/reference_files/
+uploaded_files/reference_files/*
 !uploaded_files/reference_files/.gitkeep
 
 # Large bioinformatics files
@@ -31,8 +30,12 @@ uploaded_files/*
 # Keep example files even if they are compressed or VCF-like
 !example_data/
 !example_data/**
-!uploaded_files/example_downloads/
-!uploaded_files/example_downloads/**
+
+# Local release records and credentials
+/TEMPORARY_ORCHESTRATOR_HANDOVER.md
+/docs/SV_EVIZ_RELEASE_VALIDATION.md
+.env
+.env.local
 
 # OS/editor files
 .DS_Store

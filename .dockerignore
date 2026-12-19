@@ -1,9 +1,18 @@
 .git
+.env
+.env.local
+TEMPORARY_ORCHESTRATOR_HANDOVER.md
+docs/SV_EVIZ_RELEASE_VALIDATION.md
 __pycache__
 *.pyc
 .ipynb_checkpoints
 
-uploaded_files/
+uploaded_files/*
+!uploaded_files/.gitkeep
+!uploaded_files/univar.vcf
+!uploaded_files/reference_files/
+uploaded_files/reference_files/*
+!uploaded_files/reference_files/.gitkeep
 *.bam
 *.sam
 *.cram

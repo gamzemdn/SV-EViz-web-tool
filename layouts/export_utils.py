@@ -1,5 +1,7 @@
 import os
 import re
+import tempfile
+import uuid
 import zipfile
 import pandas as pd
 import plotly.graph_objects as go
@@ -139,7 +141,9 @@ def _save_tables_from_components(components, tables_dir):
 
                 table_name = f"table_{table_counter:03d}"
                 csv_path = os.path.join(tables_dir, f"{table_name}.csv")
-                df.to_csv(csv_path, index=False)
+                csv_df = df.apply(lambda column: column.map(_spreadsheet_safe_csv))
+                csv_df.columns = [_spreadsheet_safe_csv(name) for name in csv_df.columns]
+                csv_df.to_csv(csv_path, index=False)
 
                 saved.append(csv_path)
                 table_dfs.append((table_name, df))
@@ -153,7 +157,11 @@ def _save_tables_from_components(components, tables_dir):
         try:
             with pd.ExcelWriter(excel_path, engine="openpyxl") as writer:
                 for sheet_name, df in table_dfs:
-                    df.to_excel(writer, sheet_name=sheet_name[:31], index=False)
+                    df.to_excel(writer, sheet_name=sheet_name, index=False)
+                    for row in writer.sheets[sheet_name].iter_rows():
+                        for cell in row:
+                            if cell.data_type == "f":
+                                cell.data_type = "s"
 
             saved.append(excel_path)
         except Exception:
@@ -162,54 +170,41 @@ def _save_tables_from_components(components, tables_dir):
     return saved
 
 
-def _zip_folder(source_dir, zip_path):
-    os.makedirs(os.path.dirname(zip_path), exist_ok=True)
-
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zipf:
-        for root, dirs, files in os.walk(source_dir):
-            for file in files:
-                abs_path = os.path.join(root, file)
-
-                # Do not put the zip inside itself
-                if os.path.abspath(abs_path) == os.path.abspath(zip_path):
-                    continue
-
-                rel_path = os.path.relpath(abs_path, source_dir)
-                zipf.write(abs_path, rel_path)
-
-    return zip_path
+def _spreadsheet_safe_csv(value):
+    if isinstance(value, str) and (
+        value.lstrip().startswith(("=", "+", "-", "@")) or value.startswith(("\t", "\r", "\n"))
+    ):
+        return "'" + value
+    return value
 
 
-def create_run_export_package(run_dir, components, zip_prefix="exports"):
-    """
-    Save all visible Dash DataTables and Plotly Graphs from a result block
-    into the run folder, then create a zip package.
-
-    Returns:
-        zip_path, saved_files
-    """
+def create_run_export_package(run_dir, components, zip_prefix="exports", *, extra_files=None):
+    """Package one render and publish its completed ZIP under a unique name."""
     run_dir = os.path.abspath(run_dir)
-
-    tables_dir = os.path.join(run_dir, "tables")
-    figures_dir = os.path.join(run_dir, "figures")
     downloads_dir = os.path.join(run_dir, "downloads")
-
-    os.makedirs(tables_dir, exist_ok=True)
-    os.makedirs(figures_dir, exist_ok=True)
     os.makedirs(downloads_dir, exist_ok=True)
-
-    saved_files = []
-
-    saved_files.extend(_save_tables_from_components(components, tables_dir))
-    saved_files.extend(_save_graphs_from_components(components, figures_dir))
-
     run_name = os.path.basename(run_dir)
-    zip_name = f"{run_name}_{zip_prefix}.zip"
-    zip_path = os.path.join(downloads_dir, zip_name)
+    zip_path = os.path.join(downloads_dir, f"{run_name}_{uuid.uuid4().hex[:12]}_{zip_prefix}.zip")
 
-    _zip_folder(run_dir, zip_path)
+    with tempfile.TemporaryDirectory(dir=downloads_dir) as staging:
+        saved_files = _save_tables_from_components(components, os.path.join(staging, "tables"))
+        saved_files.extend(_save_graphs_from_components(components, os.path.join(staging, "figures")))
+        generated_files = {os.path.relpath(path, staging): path for path in saved_files}
+        archive_path = os.path.join(staging, "package.zip")
 
-    return zip_path, saved_files
+        with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as archive:
+            for root, dirs, files in os.walk(run_dir):
+                dirs[:] = [name for name in dirs if name not in ("downloads", "figures", "tables")]
+                for name in files:
+                    path = os.path.join(root, name)
+                    relative = os.path.relpath(path, run_dir)
+                    if not name.lower().endswith(".zip") and relative not in (extra_files or {}):
+                        archive.write(path, relative)
+            for relative, path in {**generated_files, **(extra_files or {})}.items():
+                archive.write(path, relative)
+        os.replace(archive_path, zip_path)
+
+    return zip_path, list(generated_files) + list(extra_files or {})
 
 
 def make_zip_download_card(tool_name, run_dir, zip_path, saved_files=None):
@@ -227,7 +222,7 @@ def make_zip_download_card(tool_name, run_dir, zip_path, saved_files=None):
     return html.Div([
         html.H5("Downloadable Outputs", style={"marginTop": "15px"}),
         html.Div(
-            f"Saved files: {saved_count}. Tables and figures were saved inside the run folder.",
+            f"Generated files in ZIP: {saved_count}.",
             style={"fontSize": "13px", "color": "gray"}
         ),
         html.A(

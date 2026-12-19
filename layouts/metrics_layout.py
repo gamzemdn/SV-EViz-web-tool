@@ -5,7 +5,8 @@ import dash_bootstrap_components as dbc
 def get_metrics_layout():
     return html.Div([
         html.Div(id='output-metrics'),  # For Truvari results
-        html.Div(id='summary-visualization-output')  # For EvalSVCallers results
+        html.Div(id='summary-visualization-output'),  # For EvalSVCallers results
+        html.Div(id='svbenchmark-metrics-output')  # For SVbenchmark results
     ])
 
 '''

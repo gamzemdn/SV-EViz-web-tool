@@ -1,0 +1,25 @@
+Build.PL
+MANIFEST			This list of files
+scripts/SVcomp
+scripts/SVwiden
+scripts/SVrefine
+scripts/SVbenchmark
+scripts/SVmerge
+scripts/misc/mummer2vcf_SVs.pl
+scripts/misc/delta2bed.pl
+scripts/misc/delta2sam.pl
+lib/GTB/FASTA.pm
+lib/GTB/File.pm
+lib/NHGRI/MUMmer/AlignSet.pm
+lib/NHGRI/MiniMap2/AlignSet.pm
+lib/NHGRI/SVanalyzer/Comp.pm
+lib/NISC/Sequencing/Date.pm
+README.textile
+docs/conf.py
+docs/index.rst
+docs/make.bat
+docs/Makefile
+LICENSE
+INSTALL
+META.yml
+META.json

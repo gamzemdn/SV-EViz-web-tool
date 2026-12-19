@@ -1,5 +1,6 @@
 import os
 import io
+import re
 import base64
 import pandas as pd
 import plotly.express as px
@@ -9,7 +10,8 @@ import json
 from dash import dash_table
 import numpy as np
 import dash_bootstrap_components as dbc
-UPLOAD_DIRECTORY = "./uploaded_files/"
+APP_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+UPLOAD_DIRECTORY = os.path.join(APP_ROOT, "uploaded_files")
 METRIC_OUTPUT_DIR = os.path.join(UPLOAD_DIRECTORY, "metrics_output")
 os.makedirs(UPLOAD_DIRECTORY, exist_ok=True)
 os.makedirs(METRIC_OUTPUT_DIR, exist_ok=True)
@@ -264,6 +266,31 @@ def get_evalsvcallers_upload_section():
         ),
         html.Div(id='upload-eval-txt-status', style={'marginLeft': '10px', 'fontFamily': '"Times New Roman", Times, serif'}),
         dbc.Button('Process EvalSVcallers File', id='process-eval-button', n_clicks=0, color="primary", className="mt-2", style={'marginTop': '10px', 'fontFamily': '"Times New Roman", Times, serif'})
+    ])
+
+
+def get_svbenchmark_upload_section():
+    """Render the Metrics tab upload controls for SVbenchmark .report files."""
+    return html.Div([
+        html.Label("Upload SVbenchmark .report Output File:", style={'fontFamily': '"Times New Roman", Times, serif'}),
+        dcc.Upload(
+            id='upload-svb-file',
+            children=html.Div(['📎 Drag and Drop or ', html.A('Select *.report File')]),
+            style={
+                'width': '100%',
+                'height': '60px',
+                'lineHeight': '60px',
+                'borderWidth': '1px',
+                'borderStyle': 'dashed',
+                'borderRadius': '5px',
+                'textAlign': 'center',
+                'margin': '10px',
+                'fontFamily': '"Times New Roman", Times, serif'
+            },
+            multiple=False
+        ),
+        html.Div(id='upload-svb-txt-status', style={'marginLeft': '10px', 'fontFamily': '"Times New Roman", Times, serif'}),
+        dbc.Button('Process SVbenchmark File', id='process-svb-button', n_clicks=0, color="primary", className="mt-2", style={'marginTop': '10px', 'fontFamily': '"Times New Roman", Times, serif'})
     ])
 
 READ_COUNTS = ["2", "3", "4", "5", "6", "7", "8", "9", "10", "12"]
@@ -526,15 +553,15 @@ def parse_evalsvcallers_file(contents):
                 "SizeClass": size_class,
                 "Value": f1
             })
-        # Wide-form: accumulate
-        row_key = (svtype, size_class)
-        if row_key not in f1_rows:
-            f1_rows[row_key] = {
-                "SVTYPE": svtype,
-                "Metric": "F1-Score",
-                "SizeClass": size_class
-            }
-        f1_rows[row_key][rc] = f1
+            # Wide-form: accumulate
+            row_key = (svtype, size_class)
+            if row_key not in f1_rows:
+                f1_rows[row_key] = {
+                    "SVTYPE": svtype,
+                    "Metric": "F1-Score",
+                    "SizeClass": size_class
+                }
+            f1_rows[row_key][rc] = f1
 
     # Step 2: Add combined rows to df_blocks
     for row in f1_rows.values():
@@ -730,4 +757,211 @@ def generate_survivor_visuals(metrics_df):
                 height=500
             ).update_yaxes(range=[0, 1])
         )
+    ])
+
+
+def _parse_svbenchmark_float(raw_value):
+    if raw_value is None:
+        return np.nan
+    s = str(raw_value).strip()
+    if not s or s.lower() in {"nan", "na"}:
+        return np.nan
+    try:
+        val = float(s)
+        return val if np.isfinite(val) else np.nan
+    except (TypeError, ValueError):
+        return np.nan
+
+
+def parse_svbenchmark_report_text(text):
+    """
+    Parse native SVbenchmark .report plain text into a LONG DataFrame
+    with columns ['Metric', 'Value'].
+    """
+    if not text or not str(text).strip():
+        raise ValueError("Uploaded SVbenchmark report is empty.")
+
+    def _extract_int(pattern):
+        m = re.search(pattern, text, flags=re.IGNORECASE | re.MULTILINE)
+        return int(m.group(1)) if m else None
+
+    dtp = _extract_int(r"Number\s+of\s+detected\s+true\s+variants\s*\(DTP\)\s*:\s*(\d+)")
+    fn = _extract_int(r"Number\s+of\s+undetected\s+true\s+variants\s*\(FN\)\s*:\s*(\d+)")
+    ptp = _extract_int(r"Number\s+of\s+predictions\s+that\s+are\s+true\s*\(PTP\)\s*:\s*(\d+)")
+    fp = _extract_int(r"Number\s+of\s+false\s+positives\s*\(FP\)\s*:\s*(\d+)")
+
+    if None in (dtp, fn, ptp, fp):
+        raise ValueError(
+            "Uploaded file is not a valid SVbenchmark .report file "
+            "(missing DTP, FN, PTP, or FP counts)."
+        )
+
+    recall_match = re.search(
+        r"Recall\s*\(DTP/\(DTP\+FN\)\)\s*:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)|NaN|NA)\s*%",
+        text,
+        flags=re.IGNORECASE | re.MULTILINE,
+    )
+    precision_match = re.search(
+        r"Precision\s*\(PTP/\(PTP\+FP\)\)\s*:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)|NaN|NA)\s*%",
+        text,
+        flags=re.IGNORECASE | re.MULTILINE,
+    )
+    # Native SVbenchmark prints 'F1 (2*Recall*Precision/(Recall+Precision): <val>' (missing closing ')')
+    f1_match = re.search(
+        r"^\s*F1\b[^\n:]*:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)|NaN|NA)",
+        text,
+        flags=re.IGNORECASE | re.MULTILINE,
+    )
+
+    recall_pct = _parse_svbenchmark_float(recall_match.group(1)) if recall_match else np.nan
+    precision_pct = _parse_svbenchmark_float(precision_match.group(1)) if precision_match else np.nan
+
+    recall = recall_pct / 100.0 if pd.notna(recall_pct) else (
+        dtp / (dtp + fn) if (dtp + fn) > 0 else np.nan
+    )
+    precision = precision_pct / 100.0 if pd.notna(precision_pct) else (
+        ptp / (ptp + fp) if (ptp + fp) > 0 else np.nan
+    )
+
+    if f1_match:
+        f1 = _parse_svbenchmark_float(f1_match.group(1))
+    elif pd.notna(precision) and pd.notna(recall):
+        f1 = (2.0 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
+    else:
+        f1 = np.nan
+
+    rows = [
+        {"Metric": "precision", "Value": precision},
+        {"Metric": "recall", "Value": recall},
+        {"Metric": "f1", "Value": f1},
+        {"Metric": "DTP", "Value": dtp},
+        {"Metric": "PTP", "Value": ptp},
+        {"Metric": "FP", "Value": fp},
+        {"Metric": "FN", "Value": fn},
+        {"Metric": "evaluated truth count", "Value": dtp + fn},
+        {"Metric": "evaluated test count", "Value": ptp + fp},
+    ]
+    return pd.DataFrame(rows, columns=["Metric", "Value"])
+
+
+def parse_svbenchmark_file(contents):
+    """
+    Accept a Dash upload 'contents' string for an SVbenchmark .report file
+    and return a LONG DataFrame with columns ['Metric', 'Value'].
+    """
+    if not contents or "," not in contents:
+        raise ValueError("Invalid uploaded SVbenchmark report content.")
+    _, content_string = contents.split(",", 1)
+    decoded = base64.b64decode(content_string).decode("utf-8", errors="replace")
+    return parse_svbenchmark_report_text(decoded)
+
+
+def generate_svbenchmark_visuals(df):
+    """
+    Render SVbenchmark summary table and bar charts:
+      1) Summary DataTable
+      2) Performance metrics bar chart (precision, recall, f1)
+      3) Callset & error counts bar chart (FP, FN, evaluated truth count, evaluated test count)
+      4) True positive breakdown bar chart (DTP vs PTP)
+    """
+    df_long = df.copy()
+    if not {"Metric", "Value"}.issubset(df_long.columns):
+        df_long = df_long.T.reset_index()
+        df_long.columns = ["Metric", "Value"]
+
+    df_long["Value"] = pd.to_numeric(df_long["Value"], errors="coerce")
+
+    rate_keys = {"precision", "recall", "f1"}
+    table_row = {}
+    for _, row in df_long.iterrows():
+        col = row["Metric"]
+        val = row["Value"]
+        if col in rate_keys:
+            table_row[col] = f"{float(val):.4f}" if pd.notna(val) else "NaN"
+        else:
+            table_row[col] = int(val) if pd.notna(val) else "NaN"
+
+    table_df = pd.DataFrame([table_row])
+    table = dash_table.DataTable(
+        data=table_df.to_dict("records"),
+        columns=[{"name": c, "id": c} for c in table_df.columns],
+        style_table={'overflowX': 'auto'},
+        style_cell={'textAlign': 'center', 'fontFamily': '"Times New Roman", Times, serif'},
+        style_header={'backgroundColor': 'lightgrey', 'fontWeight': 'bold'},
+        page_size=15
+    )
+
+    fig1_keys = ["precision", "recall", "f1"]
+    fig1_df = df_long[df_long["Metric"].isin(fig1_keys)].copy()
+    fig1_df["Value_plot"] = fig1_df["Value"].fillna(0.0)
+    fig1_df["Value_fmt"] = fig1_df["Value"].map(lambda v: f"{v:.4f}" if pd.notna(v) else "NaN")
+
+    fig1 = px.bar(
+        fig1_df,
+        x="Metric",
+        y="Value_plot",
+        text="Value_fmt",
+        title="SVbenchmark Performance Metrics (Precision / Recall / F1)",
+        color="Metric",
+        color_discrete_sequence=px.colors.qualitative.Pastel,
+        range_y=[0, 1],
+        labels={"Value_plot": "Score"},
+    )
+    fig1.update_traces(textposition='outside')
+    fig1.update_layout(height=420, margin=dict(l=20, r=20, t=60, b=40))
+
+    fig2_order = ["FP", "FN", "evaluated truth count", "evaluated test count"]
+    present_fig2 = [k for k in fig2_order if k in set(df_long["Metric"])]
+    fig2_df = df_long[df_long["Metric"].isin(present_fig2)].copy()
+    fig2_df["Metric"] = pd.Categorical(fig2_df["Metric"], categories=present_fig2, ordered=True)
+    fig2_df = fig2_df.sort_values("Metric")
+    fig2_df["Value_plot"] = fig2_df["Value"].fillna(0.0)
+    fig2_df["Value_fmt"] = fig2_df["Value"].map(lambda v: f"{v:.0f}" if pd.notna(v) else "0")
+
+    fig2 = px.bar(
+        fig2_df,
+        x="Metric",
+        y="Value_plot",
+        text="Value_fmt",
+        title="SVbenchmark Callset & Error Counts",
+        color="Metric",
+        color_discrete_sequence=px.colors.qualitative.Vivid,
+        labels={"Value_plot": "Count"},
+    )
+    fig2.update_traces(textposition='outside')
+    fig2.update_layout(height=420, margin=dict(l=20, r=20, t=60, b=40))
+
+    fig3_order = ["DTP", "PTP"]
+    fig3_df = df_long[df_long["Metric"].isin(fig3_order)].copy()
+    fig3_df["Metric"] = pd.Categorical(fig3_df["Metric"], categories=fig3_order, ordered=True)
+    fig3_df = fig3_df.sort_values("Metric")
+    fig3_df["Value_plot"] = fig3_df["Value"].fillna(0.0)
+    fig3_df["Value_fmt"] = fig3_df["Value"].map(lambda v: f"{v:.0f}" if pd.notna(v) else "0")
+
+    fig3 = px.bar(
+        fig3_df,
+        x="Metric",
+        y="Value_plot",
+        text="Value_fmt",
+        title="SVbenchmark True Positive Breakdown (DTP vs PTP)",
+        color="Metric",
+        color_discrete_sequence=px.colors.qualitative.Set2,
+        labels={"Value_plot": "Count"},
+    )
+    fig3.update_traces(textposition='outside')
+    fig3.update_layout(height=420, margin=dict(l=20, r=20, t=60, b=40))
+
+    return html.Div([
+        html.H4("SVbenchmark Summary Metrics", style={'marginTop': '0px'}),
+        html.Div(
+            "Note: SVbenchmark reports truth-side Detected True Variants (DTP; Recall = DTP / (DTP + FN)) "
+            "separately from test-side Predictions That Are True (PTP; Precision = PTP / (PTP + FP)). "
+            "Genotype concordance is not evaluated by SVbenchmark.",
+            style={'fontSize': '12px', 'color': '#555', 'marginBottom': '8px'}
+        ),
+        table,
+        html.Br(),
+        dcc.Graph(figure=fig1),
+        dcc.Graph(figure=fig2),
+        dcc.Graph(figure=fig3)
     ])

@@ -1,0 +1,221 @@
+{
+  "bed_contigs": {
+    "chr1": 725,
+    "chr10": 444,
+    "chr11": 455,
+    "chr12": 473,
+    "chr13": 336,
+    "chr14": 294,
+    "chr15": 287,
+    "chr16": 326,
+    "chr17": 280,
+    "chr18": 254,
+    "chr19": 258,
+    "chr2": 790,
+    "chr20": 214,
+    "chr21": 126,
+    "chr22": 131,
+    "chr3": 650,
+    "chr4": 664,
+    "chr5": 642,
+    "chr6": 522,
+    "chr7": 592,
+    "chr8": 496,
+    "chr9": 366,
+    "chrX": 296,
+    "chrY": 37
+  },
+  "bed_intervals": 9658,
+  "benchmark_script_sha256": "04b9525909fcdd3cb7e76c292aa9e59b00e2fd547a3bab12b09ce7bad9768cff",
+  "category_contigs": {
+    "DTP": [
+      "chr1",
+      "chr10",
+      "chr11",
+      "chr12",
+      "chr13",
+      "chr14",
+      "chr15",
+      "chr16",
+      "chr17",
+      "chr18",
+      "chr19",
+      "chr2",
+      "chr20",
+      "chr21",
+      "chr22",
+      "chr3",
+      "chr4",
+      "chr5",
+      "chr6",
+      "chr7",
+      "chr8",
+      "chr9",
+      "chrX"
+    ],
+    "FN": [
+      "chr1",
+      "chr10",
+      "chr11",
+      "chr12",
+      "chr13",
+      "chr14",
+      "chr15",
+      "chr16",
+      "chr17",
+      "chr18",
+      "chr19",
+      "chr2",
+      "chr20",
+      "chr21",
+      "chr22",
+      "chr3",
+      "chr4",
+      "chr5",
+      "chr6",
+      "chr7",
+      "chr8",
+      "chr9",
+      "chrX",
+      "chrY"
+    ],
+    "FP": [
+      "chr1",
+      "chr10",
+      "chr11",
+      "chr12",
+      "chr13",
+      "chr14",
+      "chr15",
+      "chr16",
+      "chr17",
+      "chr18",
+      "chr19",
+      "chr2",
+      "chr20",
+      "chr21",
+      "chr22",
+      "chr3",
+      "chr4",
+      "chr5",
+      "chr6",
+      "chr7",
+      "chr8",
+      "chr9",
+      "chrX"
+    ],
+    "PTP": [
+      "chr1",
+      "chr10",
+      "chr11",
+      "chr12",
+      "chr13",
+      "chr14",
+      "chr15",
+      "chr16",
+      "chr17",
+      "chr18",
+      "chr19",
+      "chr2",
+      "chr20",
+      "chr21",
+      "chr22",
+      "chr3",
+      "chr4",
+      "chr5",
+      "chr6",
+      "chr7",
+      "chr8",
+      "chr9",
+      "chrX"
+    ]
+  },
+  "contig_lengths": {
+    "chr1": 248956422,
+    "chr10": 133797422,
+    "chr11": 135086622,
+    "chr12": 133275309,
+    "chr13": 114364328,
+    "chr14": 107043718,
+    "chr15": 101991189,
+    "chr16": 90338345,
+    "chr17": 83257441,
+    "chr18": 80373285,
+    "chr19": 58617616,
+    "chr2": 242193529,
+    "chr20": 64444167,
+    "chr21": 46709983,
+    "chr22": 50818468,
+    "chr3": 198295559,
+    "chr4": 190214555,
+    "chr5": 181538259,
+    "chr6": 170805979,
+    "chr7": 159345973,
+    "chr8": 145138636,
+    "chr9": 138394717,
+    "chrX": 156040895,
+    "chrY": 57227415
+  },
+  "counts": {
+    "DTP": 6316,
+    "FN": 21862,
+    "FP": 652,
+    "PTP": 5750
+  },
+  "distance_candidates": 16983,
+  "files": {
+    "derived_dtp.vcf.gz": {
+      "bytes": 1072290,
+      "sha256": "170eaa198eb117a4ffc2ae47ec5e22dadf0b11a65c868b5c0834a65bab36aa1e"
+    },
+    "derived_ptp.vcf.gz": {
+      "bytes": 458901,
+      "sha256": "8016b69661c38a29a49a977980199c532a2a8d92779bcbdc128843db5c5015dd"
+    },
+    "svbenchmark.distances.gz": {
+      "bytes": 466414,
+      "sha256": "504202e2fac1e8cc54393f9d6fa375f03fd18cfba389dabf11a341b38da18b33"
+    },
+    "svbenchmark.falsenegatives.vcf.gz": {
+      "bytes": 3114063,
+      "sha256": "29a1ea51fa814c14f330c205bbc05f4ea81d51d76575e482a37441ff05355b04"
+    },
+    "svbenchmark.falsepositives.vcf.gz": {
+      "bytes": 39426,
+      "sha256": "7b5a6b482bda376b64468f41e2da3b51325c2d9f6bc1c317b7698d16ae5d2949"
+    },
+    "svbenchmark.report": {
+      "bytes": 321,
+      "sha256": "f9ff914a35d6f84fe332b89676fcb8cdbd01b557a48697a3535d255d8cccba95"
+    }
+  },
+  "inputs": {
+    "example_data/comparison/truvari/GRCh38_HG002-T2TQ100-V1.0_stvar.vcf": "4dfcbd4c8a959e29bb56a65c677931facb4e8bcd7df0c4f5f296fce2ea039270",
+    "example_data/comparison/truvari/GRCh38_HG2-T2TQ100-V1.1_stvar.benchmark.bed": "2f75ce942e1dd9e1a443e4e04fac640104aae5e23fba24d7d3f2c1f1f9985b00",
+    "example_data/comparison/truvari/HG002_manta.vcf": "0d5e5513330dcd065315b0530c367995a8a1382dd60d6d8bf554ab25de145667"
+  },
+  "parameters": {
+    "maxdist": 100000,
+    "minsize": 50,
+    "normdist": 1.0,
+    "normshift": 1.0,
+    "normsizediff": 1.0,
+    "testfilter": "PASS",
+    "truthfilter": null
+  },
+  "reference": {
+    "assembly": "GRCh38.p12",
+    "fai_sha256": "dd7562ed0e5fd8b7f47472e78b2296046ccc44dcf2710a4cb413e136fba06b50",
+    "name": "hg38.p12.fa",
+    "sha256": "4807df077001ea582d968884358a17ee6f0daa620c2b3afd1f96f0e22ff54137"
+  },
+  "reference_allele_checks": {
+    "GRCh38_HG002-T2TQ100-V1.0_stvar.vcf": {
+      "match": 86139
+    },
+    "HG002_manta.vcf": {
+      "match": 10912
+    }
+  },
+  "tool": "SVanalyzer 0.36 (Bioconda 0.36-pl5321hdfd78af_2)"
+}

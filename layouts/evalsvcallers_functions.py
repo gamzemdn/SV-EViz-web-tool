@@ -1,27 +1,52 @@
 import os
+import re
+import shutil
 import subprocess
 import base64
 import datetime
+import uuid
 from dash import html
 import time
 
-UPLOAD_DIRECTORY = "./uploaded_files/"
+from layouts.workspace_storage import DATA_ROOT, owned_file, session_path, univar_path
+
+APP_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+UPLOAD_DIRECTORY = str(DATA_ROOT)
 EVAL_OUTPUT_DIR = os.path.join(UPLOAD_DIRECTORY, "evalsvcallers_output")
-os.makedirs(EVAL_OUTPUT_DIR, exist_ok=True)
+os.makedirs(session_path(EVAL_OUTPUT_DIR), exist_ok=True)
 
 EVAL_UPLOAD_CACHE_DIR = os.path.join(EVAL_OUTPUT_DIR, "upload_cache")
-os.makedirs(EVAL_UPLOAD_CACHE_DIR, exist_ok=True)
+EVAL_RAW_UPLOAD_DIR = os.path.join(EVAL_UPLOAD_CACHE_DIR, "raw")
+os.makedirs(session_path(EVAL_UPLOAD_CACHE_DIR), exist_ok=True)
 
-APP_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 EVALSVCALLERS_DIR = os.path.join(APP_ROOT, "EvalSVcallers-master")
 
+SUPPORTED_EVAL_CALLERS = frozenset({
+    "BASIL-ANISE", "BICseq2", "BreakDancer", "BreakSeek", "BreakSeq2", "Breakway",
+    "CNVnator", "Control-FREEC", "CREST", "DELLY", "DIGTYPER", "DINUMT", "ERDS",
+    "FermiKit", "forestSV", "GASVpro", "GenomeStrip", "GRIDSS", "HGT-ID", "Hydra-sv", "iCopyDAV",
+    "inGAP-sv", "ITIS", "laSV", "Lumpy", "Manta", "MATCHCLIP", "Meerkat", "MELT", "metaSV", "MindTheGap",
+    "Mobster", "OncoSNP-Seq", "Pindel", "PBHoney-NGM", "PBHoney", "PennCNV-Seq", "PRISM", "RAPTR", "readDepth", "RetroSeq",
+    "Sniffles", "Socrates", "SoftSearch", "SoftSV", "SoloDel", "SvABA",
+    "SVDetect", "SVfinder", "SVseq2", "SVIM", "Tangram", "Tea", "TEMP", "TIDDIT", "Ulysses", "Vaquita", "VariationHunter",
+    "VirusFinder2", "Wham",
+})
+
 def _decode_upload_content(content):
-    content_type, content_string = content.split(",", 1)
-    return base64.b64decode(content_string)
+    if not isinstance(content, str):
+        raise ValueError("Expected a base64 file upload.")
+    header, content_string = content.split(",", 1)
+    if not header.endswith(";base64"):
+        raise ValueError("Expected a base64 file upload.")
+    return base64.b64decode(content_string, validate=True)
 
 
 def _safe_name(name):
-    return os.path.basename(name)
+    base = os.path.basename(str(name or ""))
+    if base in ("", ".", ".."):
+        raise ValueError("Invalid uploaded file name.")
+    # Strip shell/path metacharacters because Perl conversion scripts pass paths in backticks
+    return re.sub(r"[^A-Za-z0-9._-]", "_", base)
 
 
 def _detect_extension(path):
@@ -39,30 +64,13 @@ def _detect_extension(path):
         return ".txt"
 
     return os.path.splitext(path)[1]
-def _remove_from_eval_upload_cache(path):
+def save_file(name, content, *, raw=False):
     """
-    Remove temporary EvalSVcallers uploaded file after it has been copied
-    into the run-specific inputs folder.
-    Only files inside evalsvcallers_output/upload_cache are deleted.
-    """
-    try:
-        if not path:
-            return
-
-        path = os.path.abspath(path)
-        cache_dir = os.path.abspath(EVAL_UPLOAD_CACHE_DIR)
-
-        if os.path.exists(path) and os.path.commonpath([path, cache_dir]) == cache_dir:
-            os.remove(path)
-
-    except Exception:
-        pass
-def save_file(name, content):
-    """
-    Save uploaded EvalSVcallers files into a temporary upload cache.
+    Save uploaded EvalSVcallers files into a temporary upload cache using a unique filename.
     The files are copied into the specific run folder when evaluation starts.
     """
-    os.makedirs(EVAL_UPLOAD_CACHE_DIR, exist_ok=True)
+    cache_dir = session_path(EVAL_RAW_UPLOAD_DIR if raw else EVAL_UPLOAD_CACHE_DIR)
+    os.makedirs(cache_dir, exist_ok=True)
 
     if not name or not content:
         raise ValueError("Uploaded file name or content is missing.")
@@ -70,56 +78,69 @@ def save_file(name, content):
     data = _decode_upload_content(content)
     safe_name = _safe_name(name)
 
-    path = os.path.abspath(os.path.join(EVAL_UPLOAD_CACHE_DIR, safe_name))
+    path = os.path.abspath(os.path.join(cache_dir, f"{uuid.uuid4().hex}_{safe_name}"))
 
     with open(path, "wb") as fp:
         fp.write(data)
 
     return path
 
-def save_custom_reference_file(content, original_filename=None):
+
+def save_eval_custom_reference(content, original_filename=None):
     """
-    Save uploaded custom reference file into EvalSVcallers upload cache.
-    It is stored as reference.vcf so the later evaluation step can locate it.
+    Save uploaded custom reference file into EvalSVcallers upload cache under a
+    unique per-upload path and return (status_message, saved_path).
     """
     try:
-        os.makedirs(EVAL_UPLOAD_CACHE_DIR, exist_ok=True)
+        os.makedirs(session_path(EVAL_UPLOAD_CACHE_DIR), exist_ok=True)
 
         if not content:
-            return "❌ No content to save."
+            return "❌ No content to save.", None
 
         decoded = _decode_upload_content(content)
-
-        ref_path = os.path.abspath(os.path.join(EVAL_UPLOAD_CACHE_DIR, "reference.vcf"))
+        shown_name = _safe_name(original_filename) if original_filename else "reference.vcf"
+        ref_path = os.path.abspath(
+            os.path.join(session_path(EVAL_UPLOAD_CACHE_DIR), f"{uuid.uuid4().hex[:8]}_{shown_name}")
+        )
 
         with open(ref_path, "wb") as f:
             f.write(decoded)
 
-        shown_name = original_filename if original_filename else "reference.vcf"
-
-        return (
+        msg = (
             f"✅ Reference file uploaded successfully: {shown_name}. "
             f"It will be copied into the run-specific inputs folder during evaluation."
         )
+        return msg, ref_path
 
     except Exception as e:
-        return f"❌ Failed to save reference file: {str(e)}"
+        return f"❌ Failed to save reference file: {str(e)}", None
+
+
+def save_custom_reference_file(content, original_filename=None):
+    """
+    Backwards-compatible wrapper storing custom reference in upload cache.
+    """
+    msg, _ = save_eval_custom_reference(content, original_filename=original_filename)
+    return msg
+
+
 def parse_uploaded_files(contents_list, names_list, dates_list):
     items = []
+    saved_paths = []
 
     for c, n, d in zip(contents_list, names_list, dates_list):
         saved_path = save_file(n, c)
-        timestamp = datetime.datetime.fromtimestamp(d)
+        saved_paths.append(saved_path)
 
         items.append(
             html.P([
-                f"✅ Uploaded {n}",
+                f"✅ Uploaded {os.path.basename(str(n))}",
                 html.Br(),
-                html.Small(f"Temporary path: {saved_path}", style={"color": "gray"})
+                html.Small(f"Staged file: {os.path.basename(saved_path)}", style={"color": "gray"})
             ])
         )
 
-    return html.Ul(items)
+    return html.Ul(items), saved_paths
 def _resolve_eval_input_file(path_or_name):
     """
     Resolve uploaded/cache/root paths safely.
@@ -132,12 +153,12 @@ def _resolve_eval_input_file(path_or_name):
         return os.path.abspath(path_or_name)
 
     # cache path
-    cache_path = os.path.abspath(os.path.join(EVAL_UPLOAD_CACHE_DIR, os.path.basename(path_or_name)))
+    cache_path = os.path.abspath(os.path.join(session_path(EVAL_UPLOAD_CACHE_DIR), os.path.basename(path_or_name)))
     if os.path.exists(cache_path):
         return cache_path
 
     # old root path fallback
-    root_path = os.path.abspath(os.path.join(EVAL_OUTPUT_DIR, os.path.basename(path_or_name)))
+    root_path = os.path.abspath(os.path.join(session_path(EVAL_OUTPUT_DIR), os.path.basename(path_or_name)))
     if os.path.exists(root_path):
         return root_path
 
@@ -194,26 +215,18 @@ def _write_eval_input_manifest(
         f.write(f"Region BED: {region_bed_path if region_bed_path else 'Not used'}\n")
 
 
-def _get_run_dir_from_converted_file(converted_file):
-    """
-    If converted_file is already inside run_xxx/inputs, reuse that run.
-    Otherwise return None.
-    """
-    converted_file = os.path.abspath(converted_file)
-    parent_dir = os.path.dirname(converted_file)
-
-    if os.path.basename(parent_dir) == "inputs":
-        run_dir = os.path.dirname(parent_dir)
-        if os.path.basename(run_dir).startswith("run_"):
-            return run_dir
-
-    return None
-
 def run_conversion(caller_tool, uploaded_filename):
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 
     if not caller_tool or not uploaded_filename:
         return "❌ Caller tool or filename missing.", "", ""
+
+    caller_tool = str(caller_tool).strip()
+    if caller_tool not in SUPPORTED_EVAL_CALLERS or not re.fullmatch(r"[A-Za-z0-9_-]+", caller_tool):
+        return f"❌ Invalid or unsupported caller tool: {caller_tool}", "", ""
+
+    if caller_tool == "Mobster":
+        return "❌ Caller 'Mobster' requires a --class option (MEI|NUMT|VEI) not yet supported in SV-EViz.", "", ""
 
     conversion_script = os.path.join(
         EVALSVCALLERS_DIR,
@@ -225,9 +238,9 @@ def run_conversion(caller_tool, uploaded_filename):
     if not input_file:
         return f"❌ Uploaded input file not found: {uploaded_filename}", "", ""
 
-    run_dir = os.path.abspath(os.path.join(EVAL_OUTPUT_DIR, f"run_{timestamp}"))
+    run_dir = os.path.abspath(os.path.join(session_path(EVAL_OUTPUT_DIR), f"run_{timestamp}_{uuid.uuid4().hex[:6]}"))
     inputs_dir = os.path.join(run_dir, "inputs")
-    os.makedirs(inputs_dir, exist_ok=True)
+    os.makedirs(inputs_dir, exist_ok=False)
 
     log_file = os.path.join(run_dir, "conversion_log.txt")
 
@@ -236,24 +249,27 @@ def run_conversion(caller_tool, uploaded_filename):
         inputs_dir,
         "raw_caller_input"
     )
+    if not re.fullmatch(r"[A-Za-z0-9_./:-]+", raw_input_run):
+        return "❌ Unsafe characters detected in staged input path.", "", ""
 
     converted_filename = f"converted_{caller_tool}_{timestamp}.vcf"
     converted_file = os.path.abspath(os.path.join(inputs_dir, converted_filename))
 
-    command = f"{conversion_script} -t {caller_tool} '{raw_input_run}' > '{converted_file}'"
+    perl_bin = shutil.which("perl") or "perl"
+    cmd = [perl_bin, conversion_script, "-t", caller_tool, raw_input_run]
 
     try:
         with open(log_file, "a") as log:
-            log.write(f"Command: {command}\n")
-            subprocess.run(command, shell=True, check=True, stderr=log)
+            log.write(f"Command: {' '.join(cmd)} > {converted_file}\n")
+            with open(converted_file, "wb") as out_fh:
+                subprocess.run(cmd, stdout=out_fh, stderr=log, check=True, timeout=600)
         
         if os.path.exists(converted_file) and os.path.getsize(converted_file) > 0:
-            _remove_from_eval_upload_cache(input_file)
             return (
                 html.Div([
                     html.Div("✅ Conversion completed."),
-                    html.Div(f"Run directory: {run_dir}"),
-                    html.Div(f"Converted file: {converted_file}"),
+                    html.Div(f"Run ID: {os.path.basename(run_dir)}"),
+                    html.Div(f"Converted file: {os.path.basename(converted_file)}"),
                     html.Div("Please set the parameters and click Run EvalSVcallers button.")
                 ]),
                 converted_file,
@@ -270,7 +286,7 @@ def run_evaluation(
     selected_converted_file, reference_choice, caller_tool, timestamp,
     st_basic, l_basic, xl_basic, rl_basic, rxl_basic, mo_basic, of_basic,
     parent1_content, parent1, parent2_content, parent2, rb_content, rb,
-    c, mr, rs, mins, eg, eb, i, y, sm
+    c, mr, rs, mins, eg, eb, i, y, sm, custom_ref_path=None
 ):
     evalsvcallers_script = os.path.join(
         EVALSVCALLERS_DIR,
@@ -288,14 +304,8 @@ def run_evaluation(
     if not converted_file_original:
         return html.Div(f"❌ Converted file not found: {selected_converted_file}"), None, None
 
-    existing_run_dir = _get_run_dir_from_converted_file(converted_file_original)
-
-    if existing_run_dir:
-        run_dir = existing_run_dir
-    else:
-        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        run_dir = os.path.abspath(os.path.join(EVAL_OUTPUT_DIR, f"run_{timestamp}"))
-
+    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_dir = os.path.join(session_path(EVAL_OUTPUT_DIR), f"run_{timestamp}_{uuid.uuid4().hex[:6]}")
     inputs_dir = os.path.join(run_dir, "inputs")
     output_dir = os.path.join(run_dir, "evalsvcallers_output")
 
@@ -304,28 +314,41 @@ def run_evaluation(
 
     log_file = os.path.join(run_dir, "evaluation_log.txt")
 
-    # Copy converted file into this run inputs folder if it is not already there
-    if os.path.abspath(os.path.dirname(converted_file_original)) == os.path.abspath(inputs_dir):
-        converted_file = converted_file_original
-    else:
-        converted_file = _copy_input_to_eval_run(
-            converted_file_original,
-            inputs_dir,
-            "converted_input"
+    converted_file = _copy_input_to_eval_run(converted_file_original, inputs_dir, "converted_input")
+    conversion_inputs = os.path.dirname(converted_file_original)
+    if os.path.basename(conversion_inputs) == "inputs":
+        conversion_log = owned_file(
+            os.path.join(os.path.dirname(conversion_inputs), "conversion_log.txt"), EVAL_OUTPUT_DIR
         )
+        if conversion_log:
+            shutil.copy2(conversion_log, run_dir)
+            for name in os.listdir(conversion_inputs):
+                if name == "raw_caller_input" or name.startswith("raw_caller_input."):
+                    original = owned_file(os.path.join(conversion_inputs, name), EVAL_OUTPUT_DIR)
+                    if original:
+                        shutil.copy2(original, inputs_dir)
 
     if not caller_tool:
         try:
-            caller_tool = os.path.basename(converted_file).split("_")[1]
+            caller_tool = os.path.basename(converted_file_original).split("_")[1]
         except Exception:
             caller_tool = "caller"
 
     base_name = os.path.splitext(os.path.basename(converted_file))[0]
 
-    output_vcf_tp_fp = os.path.abspath(os.path.join(output_dir, f"{base_name}.TF.vcf"))
+    of_val = int(of_basic) if of_basic is not None else 3
+    if of_val not in (0, 1, 2, 3):
+        return html.Div("❌ Invalid -of value (must be 0, 1, 2, or 3)."), None, None
+
+    of_suffix_map = {1: ".TP.vcf", 2: ".FP.vcf", 3: ".TF.vcf"}
+    output_vcf_tp_fp = (
+        os.path.abspath(os.path.join(output_dir, f"{base_name}{of_suffix_map[of_val]}"))
+        if of_val in of_suffix_map else None
+    )
     output_txt_eval = os.path.abspath(os.path.join(output_dir, f"{base_name}.eval.txt"))
 
-    command = [evalsvcallers_script]
+    perl_bin = shutil.which("perl") or "perl"
+    command = [perl_bin, evalsvcallers_script]
 
     reference_original = None
     reference_run = None
@@ -335,7 +358,7 @@ def run_evaluation(
         command.extend(["-r", reference_choice, converted_file])
 
     elif reference_choice == "univar":
-        reference_original = os.path.abspath(os.path.join(UPLOAD_DIRECTORY, "univar.vcf"))
+        reference_original = os.path.abspath(univar_path())
 
         if not os.path.exists(reference_original):
             return html.Div("❌ Univar SV catalog not found."), None, None
@@ -349,7 +372,10 @@ def run_evaluation(
         command.extend(["-r2", reference_run, converted_file])
 
     else:
-        reference_original = os.path.abspath(os.path.join(EVAL_UPLOAD_CACHE_DIR, "reference.vcf"))
+        if custom_ref_path and os.path.exists(os.path.abspath(custom_ref_path)):
+            reference_original = os.path.abspath(custom_ref_path)
+        else:
+            reference_original = os.path.abspath(os.path.join(session_path(EVAL_UPLOAD_CACHE_DIR), "reference.vcf"))
 
         if not os.path.exists(reference_original):
             return html.Div("❌ Reference file not uploaded."), None, None
@@ -362,19 +388,25 @@ def run_evaluation(
 
         command.extend(["-r2", reference_run, converted_file])
 
-    # Basic params
+    # Basic params (validated)
     if st_basic:
-        command.extend(["-st", st_basic])
+        st_str = str(st_basic).strip()
+        if not re.fullmatch(r"[A-Za-z,]+", st_str):
+            return html.Div("❌ Invalid -st SV type filter (letters/commas only)."), None, None
+        command.extend(["-st", st_str])
     if l_basic is not None:
-        command.extend(["-l", str(l_basic)])
+        command.extend(["-l", str(max(0, int(l_basic)))])
     if xl_basic is not None:
-        command.extend(["-xl", str(xl_basic)])
+        command.extend(["-xl", str(max(0, int(xl_basic)))])
     if rl_basic is not None:
-        command.extend(["-rl", str(rl_basic)])
+        command.extend(["-rl", str(max(0, int(rl_basic)))])
     if rxl_basic is not None:
-        command.extend(["-rxl", str(rxl_basic)])
+        command.extend(["-rxl", str(max(0, int(rxl_basic)))])
     if mo_basic is not None:
-        command.extend(["-mo", str(mo_basic)])
+        mo_val = float(mo_basic)
+        if not (0.0 <= mo_val <= 1.0):
+            return html.Div("❌ Minimum overlap (-mo) must be between 0 and 1."), None, None
+        command.extend(["-mo", str(mo_val)])
 
     # Advanced uploads are saved directly into run inputs folder
     def decode_and_save_to_inputs(content, filename, prefix):
@@ -401,15 +433,21 @@ def run_evaluation(
     if rb_path:
         command.extend(["-rb", rb_path])
 
-    # Advanced numeric/string flags
+    # Advanced numeric/string flags (validated)
     if c:
-        command.extend(["-c", c])
+        c_str = str(c).strip()
+        if not re.fullmatch(r"[A-Za-z0-9,._-]+", c_str):
+            return html.Div("❌ Invalid -c chromosome specification."), None, None
+        command.extend(["-c", c_str])
     if mr is not None:
-        command.extend(["-mr", str(mr)])
+        command.extend(["-mr", str(max(0, int(mr)))])
     if rs is not None:
-        command.extend(["-rs", str(rs)])
+        rs_val = int(rs)
+        if rs_val not in (1, 2):
+            return html.Div("❌ Read Set (-rs) must be 1 or 2."), None, None
+        command.extend(["-rs", str(rs_val)])
     if mins is not None:
-        command.extend(["-mins", str(mins)])
+        command.extend(["-mins", str(max(0, int(mins)))])
     if eg:
         command.append("-eg")
     if eb:
@@ -422,10 +460,7 @@ def run_evaluation(
         command.append("-sm")
 
     # Output file type
-    if of_basic is not None:
-        command.extend(["-of", str(of_basic)])
-    else:
-        command.extend(["-of", "3"])
+    command.extend(["-of", str(of_val)])
 
     manifest_path = os.path.join(inputs_dir, "input_manifest.txt")
     _write_eval_input_manifest(
@@ -439,10 +474,6 @@ def run_evaluation(
         parent2_path=p2_path,
         region_bed_path=rb_path
     )
-    _remove_from_eval_upload_cache(converted_file_original)
-    
-    if reference_original:
-        _remove_from_eval_upload_cache(reference_original)
     with open(log_file, "a") as log:
         log.write(f"Run directory: {run_dir}\n")
         log.write(f"Output directory: {output_dir}\n")
@@ -454,16 +485,17 @@ def run_evaluation(
                 stderr=log,
                 stdout=log,
                 cwd=output_dir,
-                check=True
+                check=True,
+                timeout=600,
             )
 
             return html.Div([
                 html.Div("✅ EvalSVcallers evaluation completed."),
                 html.Br(),
-                html.Div(f"📁 Run directory: {run_dir}"),
-                html.Div(f"📁 Output directory: {output_dir}"),
-                html.Div(f"TP/FP File: {output_vcf_tp_fp}"),
-                html.Div(f"Metrics File: {output_txt_eval}")
+                html.Div(f"📁 Run ID: {os.path.basename(run_dir)}"),
+                html.Div(f"📁 Output folder: {os.path.basename(output_dir)}"),
+                html.Div(f"TP/FP File: {os.path.basename(output_vcf_tp_fp) if output_vcf_tp_fp else 'None (-of 0)'}"),
+                html.Div(f"Metrics File: {os.path.basename(output_txt_eval)}")
             ]), output_vcf_tp_fp, output_txt_eval
 
         except Exception as e:
