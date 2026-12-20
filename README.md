@@ -485,6 +485,10 @@ Static PNG export requires Plotly/Kaleido support and a Chromium-compatible brow
 
 ## Citations for Integrated Frameworks
 
+When using SV-EViz please cite the corresponding article:
+
+Maden, G., Sarı, F.Z., Baysan, M. et al. SV-EViz: a user-friendly web platform for structural variant evaluation and visualization. BMC Bioinformatics (2026). https://doi.org/10.1186/s12859-026-06658-y
+
 SV-EViz integrates existing SV tools and provides a graphical workflow around them. Please cite the original tools when using their corresponding modules.
 
 ### SURVIVOR
