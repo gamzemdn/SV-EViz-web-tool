@@ -1,5 +1,11 @@
 # SV-EViz · SV Evaluation & Visualization
 
+Corresponding article of SV-EViz is:
+
+Maden, G., Sarı, F.Z., Baysan, M. et al. SV-EViz: a user-friendly web platform for structural variant evaluation and visualization. BMC Bioinformatics (2026). https://doi.org/10.1186/s12859-026-06658-y
+
+---
+
 [Version 1.1.0](https://github.com/gamzemdn/SV-EViz-web-tool/releases/tag/v1.1.0) adds SVbenchmark support, genome-wide examples, and private browser workspaces. See the [changelog](CHANGELOG.md) and [release notes](docs/releases/v1.1.0.md).
 
 SV-EViz is a web-based platform for structural variant (SV) comparison, benchmarking, metric inspection, and visualization. It provides a graphical interface for commonly used SV analysis workflows and reduces the need to run multiple command-line tools manually.
@@ -484,10 +490,6 @@ Static PNG export requires Plotly/Kaleido support and a Chromium-compatible brow
 ---
 
 ## Citations for Integrated Frameworks
-
-When using SV-EViz please cite the corresponding article:
-
-Maden, G., Sarı, F.Z., Baysan, M. et al. SV-EViz: a user-friendly web platform for structural variant evaluation and visualization. BMC Bioinformatics (2026). https://doi.org/10.1186/s12859-026-06658-y
 
 SV-EViz integrates existing SV tools and provides a graphical workflow around them. Please cite the original tools when using their corresponding modules.
 
